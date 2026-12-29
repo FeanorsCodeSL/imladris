@@ -8,9 +8,9 @@ Security fixes target the `main` branch.
 
 ## Reporting a Vulnerability
 
-Open a private security advisory on GitHub if available. Otherwise contact the maintainer privately before opening a public issue. Include:
+[Report a vulnerability privately on GitHub](https://github.com/FeanorsCodeSL/imladris/security/advisories/new). Keep details out of public issues and pull requests. The following information helps maintainers reproduce and assess the problem.
 
-- affected tool or component
+- affected version or commit, operating system and component
 - reproduction steps
 - expected impact
 - whether non-default configuration is required

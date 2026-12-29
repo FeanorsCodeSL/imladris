@@ -36,7 +36,7 @@ When panel fan-out produces at least one `status == "ok"` `ChatResult`, `_run_de
 
 1. Scans every fenced ```` ``` ```` block in `text.strip()`, stripping an optional case-insensitive `json` tag followed by whitespace, and returns the first block that parses via `json.loads()` as a `dict`.
 2. If no fenced block yields a `dict`, parses the slice from the first `{` to the last `}` in `text.strip()`.
-3. `_loads_dict()` catches `(json.JSONDecodeError, ValueError, RecursionError)` so malformed text, oversized integer strings, deeply nested structures, and non-`dict` JSON values return `None` cleanly instead of raising.
+3. `_loads_dict()` returns `None` for non-dictionaries and catches `json.JSONDecodeError`, `ValueError` and `RecursionError`. A number or nested object beyond the Python decoder's limits produces a malformed JSON error. If the decoder accepts the same object, `Analysis` still rejects unknown fields with a schema error. Both paths preserve the successful panel answers.
 
 ## Degradation matrix and contract-stable envelopes
 

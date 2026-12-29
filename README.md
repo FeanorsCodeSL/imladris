@@ -1,46 +1,54 @@
 # Imladris
 
-Imladris lets your AI coding assistant convene a panel of independent language models on a hard question, compare their answers for agreements, disagreements, and blind spots, and return both that comparison and every raw answer so your assistant can write the final reply. It runs locally over standard input and output with no web server or open port, works across Claude Code, Codex, and OpenCode, and includes a full-screen terminal configurator for managing your council and keeping API keys out of config files.
+[![CI](https://github.com/FeanorsCodeSL/imladris/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/FeanorsCodeSL/imladris/actions/workflows/ci.yml) · [Releases](https://github.com/FeanorsCodeSL/imladris/releases) · [MIT license](LICENSE)
 
-Named for Imladris (Rivendell), seat of the Council of Elrond — where representatives of every free people gathered to weigh a hard decision together.
+Imladris lets **Claude Code, Codex, and OpenCode** ask several language models the same question. A judge model compares their answers and flags disagreements, missing evidence, and blind spots. Your assistant gets both the comparison and the original answers so it can write the final response.
+
+For example, ask the council to review a database migration. One model might spot a locking problem while another finds a gap in the rollback plan. You can inspect each answer, even if the judge fails.
+
+Imladris runs locally as a Model Context Protocol (MCP) server over standard input and output. It opens no listening port. You choose which OpenAI-compatible providers receive your questions.
+
+Named for Imladris (Rivendell), home of the Council of Elrond.
 
 ![Imladris Council](docs/images/Imladris%20Council.gif)
 
-## Quick start
+## Install v0.1.0
 
-1. Install the `imladris` configurator and `imladris-mcp` server (requires Git and installs `uv` automatically when absent; on macOS/Linux it also installs Python 3.13 automatically when absent, while on Windows install Python 3.13 via `uv` beforehand if absent):
+You need Git and access to at least one local or hosted model. Start with a copy of the tagged source so you can inspect the installer before running it.
 
-   ```bash
-   # macOS / Linux
-   curl -fsSL https://raw.githubusercontent.com/FeanorsCodeSL/imladris/main/scripts/install.sh | sh
-   ```
+```sh
+git clone --branch v0.1.0 --depth 1 https://github.com/FeanorsCodeSL/imladris.git
+cd imladris
+```
 
-   ```powershell
-   # Windows
-   irm https://raw.githubusercontent.com/FeanorsCodeSL/imladris/main/scripts/install.ps1 | iex
-   ```
+Run the command for your platform from that directory. Both installers set up `uv` and Python 3.13 if needed, replace any existing Imladris installation managed by `uv`, and check that `imladris --help` works.
 
-2. Run `imladris` to add your models, pick a judge, save your API keys in a restricted secrets file, and wire Claude Code, Codex, or OpenCode:
+**macOS and Linux**
 
-   ```bash
-   imladris
-   ```
+```sh
+IMLADRIS_SOURCE="$PWD" sh ./scripts/install.sh
+```
 
-   ![Imladris TUI dashboard](docs/images/tui-dashboard.svg)
+**Windows PowerShell**
 
-3. In your coding assistant, run `/council` for a single deliberation or `/council-session` for a multi-turn discussion that remembers earlier turns locally. Run `imladris doctor` to inspect your setup without showing secrets, `imladris refresh-catalog` to refresh model metadata, or `imladris clear-sessions` to delete saved discussions.
+```powershell
+.\scripts\install.ps1 -Source .
+```
 
-4. Before you share a change, run `python scripts/docs/check_knowledge_base.py`. It must pass, and it fails when the documentation is incomplete or a link is broken. Full contributor setup and verification commands live in [Engineering](docs/specification/engineering/README.md).
+## Ask your first question
 
-## Map
+1. Open a new terminal and run `imladris`. Add your models, assign panel members and a judge, and select the coding assistant you want to connect.
+2. Run `imladris doctor` to check the model list, which providers are off your network, and whether your assistant is connected.
+3. Restart the assistant and ask it to use the `imladris` tool. If your assistant exposes MCP prompts, use `/council` for one question or `/council-session` for follow-ups.
 
-- [What Imladris does, part by part](docs/specification/README.md)
-- [What you can do with Imladris (user stories)](docs/specification/stories.md)
-- [Find a document for what you need](docs/README.md)
-- [The words Imladris uses](GLOSSARY.md)
-- [Why it works the way it does](docs/adr/README.md)
+> Use Imladris to review this migration plan. Where could it block writes, and what should we verify before rolling back?
 
-## Project policies and license
+![Imladris terminal configurator showing the model roster and roles](docs/images/tui-dashboard.svg)
 
-- License: [MIT](LICENSE)
-- Policies: [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Third-Party Notices](THIRD-PARTY-NOTICES.md)
+**Before sharing sensitive material**, check the panel and judge destinations. Hosted providers receive prompt data and may charge for each call. Sessions save history locally and send prior turns to the selected panel on follow-ups. See [how the local-only preset works](docs/specification/configuration/presets-and-egress.md).
+
+## Documentation and support
+
+- [How Imladris works](docs/specification/README.md) · [User stories](docs/specification/stories.md) · [Documentation index](docs/README.md) · [Glossary](GLOSSARY.md)
+- [Report a bug or suggest a feature](https://github.com/FeanorsCodeSL/imladris/issues/new/choose) · [Report a vulnerability privately](SECURITY.md)
+- [Contribute](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Third-party notices](THIRD-PARTY-NOTICES.md)

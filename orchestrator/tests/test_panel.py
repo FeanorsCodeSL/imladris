@@ -998,14 +998,19 @@ async def test_local_only_preserves_injected_mock_transport_http_client(monkeypa
         '{"consensus": ["x"], "n": ' + ("9" * 5000) + "}",
         ('{"a":' * 5000) + "1" + ("}" * 5000),
     ],
+    ids=["oversized-integer", "deeply-nested-object"],
 )
 async def test_judge_huge_int_and_deeply_nested_json_degrade_cleanly(monkeypatch, bad_judge_text):
     mapping = all_ok_mapping(analysis_text=bad_judge_text)
     resp = await _run(monkeypatch, mapping)
 
     assert resp.analysis is None
-    assert resp.meta["judge_error"] == "analysis returned malformed JSON"
-    assert {r.id for r in resp.raw_answers} == {"a", "b"}
+    error = resp.meta["judge_error"]
+    assert error == "analysis returned malformed JSON" or error.startswith("analysis schema error:")
+    assert {r.id: r.answer for r in resp.raw_answers} == {
+        "a": "answer from a",
+        "b": "answer from b",
+    }
 
 
 @pytest.mark.asyncio

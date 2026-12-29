@@ -25,6 +25,7 @@ Update these documents in the same change as the code.
 | A decision that explains today's behavior | A record in `docs/adr/`, listed in [docs/adr/README.md](adr/README.md) and under the capability's `Architectural decisions` |
 | A user-facing behavior | The feature's product contract and its row in [docs/specification/stories.md](specification/stories.md) |
 | A verification command or live check | [docs/agents/verify.md](agents/verify.md) |
+| Public installation, reporting or contribution instructions | [Quick start](../README.md), [Contributing](../CONTRIBUTING.md), [Security policy](../SECURITY.md) and the affected templates under `.github/` |
 | A change to `.agents/skills/imladris-deliberate/SKILL.md` | Keep `.claude/skills/imladris-deliberate/SKILL.md` byte-identical (verified by `orchestrator/tests/test_smoke.py::test_skill_mirrors_are_byte_identical`) |
 | A kind of change this table does not name | A new row in this table |
 
