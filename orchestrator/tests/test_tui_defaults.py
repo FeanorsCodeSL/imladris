@@ -104,3 +104,39 @@ async def test_run_defaults_screen_rejects_invalid_values(tmp_path, monkeypatch)
         status = str(app.screen.query_one("#defaults-status", Static).content)
         assert "temperature must be between 0 and 2" in status
         assert _read_json(config_path)["defaults"]["temperature"] == 0.2
+
+
+@pytest.mark.asyncio
+async def test_run_defaults_screen_can_repair_invalid_default_preset(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config_path = tmp_path / "config.json"
+    data = _config_data()
+    data["defaults"]["preset"] = "typo"
+    _write_json(config_path, data)
+    app = ImladrisApp(config_path=config_path, home=tmp_path, harness_status=_harness_status())
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app.screen.action_run_defaults()
+        await pilot.pause()
+        assert isinstance(app.screen, DefaultsScreen)
+
+        app.screen.query_one("#preset-select", Select).value = "council"
+        await pilot.click("#apply-defaults")
+        await pilot.pause()
+
+    assert _read_json(config_path)["defaults"]["preset"] == "council"
+
+
+def test_tui_app_default_home_honors_home_env_when_userprofile_differs(tmp_path, monkeypatch):
+    home_dir = tmp_path / "custom-home"
+    profile_dir = tmp_path / "user-profile"
+    home_dir.mkdir()
+    profile_dir.mkdir()
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("USERPROFILE", str(profile_dir))
+
+    app = ImladrisApp(harness_status=_harness_status())
+
+    assert app.home == home_dir
+    assert app.env_path == home_dir / ".imladris/.env"

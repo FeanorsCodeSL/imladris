@@ -9,15 +9,14 @@ attach their own generated SBOM for the exact artifacts they ship.
 
 | Package | Purpose | License |
 |---|---|---|
-| fastmcp | MCP server SDK (stdio) | Apache-2.0 |
-| openai | OpenAI-compatible async chat client (panel providers + analysis judge) | Apache-2.0 |
-| httpx | async HTTP client underlying the openai SDK | BSD-3-Clause |
+| fastmcp | MCP server SDK (stdio, v4 / MCP SDK v2) | Apache-2.0 |
+| openai | OpenAI-compatible async chat client (v3, panel providers + analysis judge) | Apache-2.0 |
+| httpx2 | async/sync HTTP client underlying OpenAI SDK v3, FastMCP v4, catalog, and probes | BSD-3-Clause |
 | pydantic | typed models + config validation | MIT |
 | PyYAML | YAML provider-list parsing | MIT |
 | structlog | structured logging | Apache-2.0 / MIT |
-| rich | terminal formatting and Textual dependency | MIT |
 | textual | full-screen configurator TUI | MIT |
-| pytest / respx / coverage / ruff | tests + lint (dev) | MIT / BSD |
+| pytest / pytest-asyncio / anyio / coverage / ruff | tests + lint (dev) | MIT / Apache-2.0 |
 
 ## Provider Endpoints
 

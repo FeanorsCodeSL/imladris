@@ -1,0 +1,5 @@
+# Installer-Managed uv Tool Distribution
+
+Imladris ships two console entry points (`imladris` and `imladris-mcp`) targeting Python 3.13, and installing directly with raw `uv tool install .` can retain stale cached environments, skip Python 3.13 provisioning, or fail silently when `PATH` or `git` prerequisites are missing. `scripts/install.sh` and `scripts/install.ps1` are the supported installation workflow for both remote git-URL installs and local source checkouts: each script verifies `git` when installing from a `git+` source, bootstraps `uv` and Python 3.13 when absent, uninstalls any existing `imladris` tool environment, clears the `imladris` uv cache, runs `uv tool install --force --reinstall --refresh`, updates shell `PATH`, and verifies `imladris --help` before finishing. Treating raw `uv tool install` as the primary workflow (rejected) bypasses these stale-environment and launch-verification safeguards and stays reserved for debugging `uv` behavior.
+
+Governs [Configurator](../specification/configurator/README.md), [CLI subcommands and installers](../specification/configurator/cli-and-installers.md), `scripts/install.sh`, and `scripts/install.ps1`.

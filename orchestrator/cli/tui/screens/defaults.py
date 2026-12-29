@@ -7,7 +7,7 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
 from textual.widgets import Button, Input, Select, Static
 
-from orchestrator.cli.config_ops import persist
+from orchestrator.cli.config_ops import persist, update_defaults
 from orchestrator.cli.tui.screens.navigation import ARROW_NAV_BINDINGS, ArrowNavigationMixin
 
 NONE_VALUE = "__none__"
@@ -60,13 +60,14 @@ class DefaultsScreen(ArrowNavigationMixin, Screen[None]):
             self._set_status("config draft is not loaded")
             return
         try:
-            config = draft.to_config()
-            defaults = config.defaults
-            defaults.preset = self._selected_preset()
-            defaults.max_tokens = self._optional_int("#max-tokens", "max output tokens")
-            defaults.timeout_s = self._positive_float("#timeout-s", "timeout seconds")
-            defaults.temperature = self._temperature()
-            defaults.max_depth = self._positive_int("#max-depth", "max recursion depth")
+            config = update_defaults(
+                draft,
+                preset=self._selected_preset(),
+                max_tokens=self._optional_int("#max-tokens", "max output tokens"),
+                timeout_s=self._positive_float("#timeout-s", "timeout seconds"),
+                temperature=self._temperature(),
+                max_depth=self._positive_int("#max-depth", "max recursion depth"),
+            )
             persist(config, {}, draft.source_path, env_path=draft.env_path)
         except Exception as exc:
             self._set_status(str(exc))
@@ -147,8 +148,3 @@ class DefaultsScreen(ArrowNavigationMixin, Screen[None]):
 
     def _set_status(self, message: str) -> None:
         self.query_one("#defaults-status", Static).update(message)
-
-    def _refresh_dashboard_widget(self) -> None:
-        refresh = getattr(self._dashboard, "refresh_dashboard", None)
-        if refresh is not None:
-            refresh()

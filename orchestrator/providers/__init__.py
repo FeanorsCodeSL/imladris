@@ -1,4 +1,4 @@
-"""Chat provider implementations (plan §7).
+"""Chat provider implementations.
 
 Every provider is OpenAI-compatible (POST /v1/chat/completions): OpenRouter,
 MiniMax, DeepSeek, local vLLM, OpenAI, Groq, Together, Fireworks, Ollama, LM

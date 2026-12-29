@@ -308,3 +308,115 @@ async def test_unchecking_last_panel_member_is_rejected(tmp_path, monkeypatch):
 
         assert "enabled panel" in _status(app, "#roles-status")
         assert _read_json(config_path)["providers"][0]["roles"] == ["panel"]
+
+
+@pytest.mark.asyncio
+async def test_roles_screen_swaps_sole_panel_member_atomically(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config_path = tmp_path / "config.json"
+    _write_json(
+        config_path,
+        {
+            "defaults": {"analysis_model": None},
+            "providers": [
+                {
+                    "id": "first",
+                    "base_url": "http://127.0.0.1:8001/v1",
+                    "model": "m1",
+                    "roles": ["panel"],
+                },
+                {
+                    "id": "second",
+                    "base_url": "http://127.0.0.1:8002/v1",
+                    "model": "m2",
+                    "roles": [],
+                },
+            ],
+        },
+    )
+
+    app = ImladrisApp(config_path=config_path, home=tmp_path, harness_status=_harness_status())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _open_roles(app, pilot)
+        app.screen.query_one("#panel-first", Checkbox).value = False
+        app.screen.query_one("#panel-second", Checkbox).value = True
+        await pilot.click("#apply-roles")
+        await _wait_for_dashboard(app, pilot)
+
+    saved = _read_json(config_path)
+    providers = {provider["id"]: provider for provider in saved["providers"]}
+    assert providers["first"]["roles"] == []
+    assert providers["second"]["roles"] == ["panel"]
+    assert saved["presets"]["council"]["panel"] == ["second"]
+
+
+@pytest.mark.asyncio
+async def test_roles_screen_uses_custom_home_env_path_when_home_env_differs(tmp_path, monkeypatch):
+    default_home = tmp_path / "default-home"
+    custom_home = tmp_path / "custom-home"
+    default_home.mkdir()
+    (custom_home / ".imladris").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(default_home))
+    monkeypatch.setenv("USERPROFILE", str(default_home))
+    monkeypatch.delenv("PANEL_KEY", raising=False)
+    monkeypatch.delenv("OTHER_KEY", raising=False)
+
+    config_path = custom_home / "config.json"
+    _write_json(config_path, _config_data())
+    (custom_home / ".imladris/.env").write_text(
+        "PANEL_KEY=panel-secret\nOTHER_KEY=other-secret\n",
+        encoding="utf-8",
+    )
+
+    app = ImladrisApp(config_path=config_path, home=custom_home, harness_status=_harness_status())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _open_roles(app, pilot)
+        app.screen.query_one("#judge-select", Select).value = "candidate"
+        await pilot.click("#apply-roles")
+        await _wait_for_dashboard(app, pilot)
+
+    saved = _read_json(config_path)
+    assert saved["defaults"]["analysis_model"] == "candidate"
+
+
+@pytest.mark.asyncio
+async def test_roles_screen_rejects_broken_custom_preset_instead_of_widening_default_panel(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("REMOTE_KEY", "remote-secret")
+    config_path = tmp_path / "config.json"
+    original_data = {
+        "defaults": {"analysis_model": None, "preset": "restricted"},
+        "providers": [
+            {
+                "id": "local",
+                "base_url": "http://127.0.0.1:8000/v1",
+                "model": "m1",
+                "roles": ["panel"],
+            },
+            {
+                "id": "remote",
+                "base_url": "https://api.vendor.example/v1",
+                "model": "m2",
+                "roles": ["panel"],
+                "api_key_env": "REMOTE_KEY",
+            },
+        ],
+        "presets": {
+            "restricted": {"panel": ["retired"]},
+        },
+    }
+    _write_json(config_path, original_data)
+
+    app = ImladrisApp(config_path=config_path, home=tmp_path, harness_status=_harness_status())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _open_roles(app, pilot)
+        await pilot.click("#apply-roles")
+        await pilot.pause()
+
+        assert isinstance(app.screen, RolesScreen)
+        assert "restricted" in _status(app, "#roles-status")
+
+    assert _read_json(config_path) == original_data

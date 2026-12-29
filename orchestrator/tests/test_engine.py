@@ -4,9 +4,8 @@ import json
 import os
 import tempfile
 
-import httpx
+import httpx2
 import pytest
-import respx
 from pydantic import ValidationError
 
 from orchestrator.json_utils import parse_lenient
@@ -53,43 +52,50 @@ def test_config_validation_missing_secret():
 
 
 @pytest.mark.asyncio
-@respx.mock
 async def test_openai_provider_success_and_4xx_and_retry():
     desc = ProviderDescriptor(id="p", base_url="https://example.test/v1", model="m", max_retries=1)
-    async with httpx.AsyncClient() as client:
-        provider = OpenAiCompatibleProvider(desc, client)
-        route = respx.post("https://example.test/v1/chat/completions").mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "model": "m",
-                    "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
-                    "usage": {"prompt_tokens": 1, "completion_tokens": 2},
-                },
-            )
+
+    called = {"ok": False}
+
+    def ok_handler(request: httpx2.Request) -> httpx2.Response:
+        assert str(request.url) == "https://example.test/v1/chat/completions"
+        called["ok"] = True
+        return httpx2.Response(
+            200,
+            json={
+                "model": "m",
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 2},
+            },
         )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(ok_handler)) as client:
+        provider = OpenAiCompatibleProvider(desc, client)
         result = await provider.complete(ChatRequest(system="s", user="u"), deadline=9999999999)
-        assert route.called
+        assert called["ok"]
         assert result.status == "ok"
         assert result.text == "ok"
         assert result.usage.output == 2
 
-        respx.post("https://example.test/v1/chat/completions").mock(
-            return_value=httpx.Response(401, text="bad")
-        )
+    def auth_error_handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(401, text="bad")
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(auth_error_handler)) as client:
+        provider = OpenAiCompatibleProvider(desc, client)
         result = await provider.complete(ChatRequest(system="s", user="u"), deadline=9999999999)
         assert result.status == "error"
         assert "HTTP 401" in (result.error or "")
 
-        calls = {"n": 0}
+    calls = {"n": 0}
 
-        def handler(request):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                return httpx.Response(500, text="oops")
-            return httpx.Response(200, json={"choices": [{"message": {"content": "retry ok"}}]})
+    def retry_handler(request: httpx2.Request) -> httpx2.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx2.Response(500, text="oops")
+        return httpx2.Response(200, json={"choices": [{"message": {"content": "retry ok"}}]})
 
-        respx.post("https://example.test/v1/chat/completions").mock(side_effect=handler)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(retry_handler)) as client:
+        provider = OpenAiCompatibleProvider(desc, client)
         result = await provider.complete(ChatRequest(system="s", user="u"), deadline=9999999999)
         assert result.status == "ok"
         assert result.text == "retry ok"
@@ -98,8 +104,6 @@ async def test_openai_provider_success_and_4xx_and_retry():
 
 @pytest.mark.asyncio
 async def test_complete_never_raises_on_response_validation_error(monkeypatch):
-    """A 2xx body that fails SDK validation is recorded terminally, not raised, with
-    latency/model preserved, so invariant 6 no longer leans on the panel catch-all."""
     from openai import APIResponseValidationError
 
     desc = ProviderDescriptor(id="p", base_url="https://example.test/v1", model="m", max_retries=2)
@@ -109,15 +113,15 @@ async def test_complete_never_raises_on_response_validation_error(monkeypatch):
     class _Boom:
         async def create(self, **kwargs):
             calls["n"] += 1
-            request = httpx.Request("POST", "https://example.test/v1/chat/completions")
-            response = httpx.Response(200, request=request, json={"bad": "shape"})
+            request = httpx2.Request("POST", "https://example.test/v1/chat/completions")
+            response = httpx2.Response(200, request=request, json={"bad": "shape"})
             raise APIResponseValidationError(response=response, body=None, message="bad shape")
 
     class _FakeClient:
         class chat:
             completions = _Boom()
 
-    async with httpx.AsyncClient() as client:
+    async with httpx2.AsyncClient() as client:
         provider = OpenAiCompatibleProvider(desc, client)
         monkeypatch.setattr(provider, "_client", lambda: _FakeClient())
         result = await provider.complete(ChatRequest(system="s", user="u"), deadline=9999999999)
@@ -129,34 +133,30 @@ async def test_complete_never_raises_on_response_validation_error(monkeypatch):
 
 
 @pytest.mark.asyncio
-@respx.mock
 async def test_no_imladris_depth_header_is_sent():
     captured = {}
 
-    def handler(request):
+    def handler(request: httpx2.Request) -> httpx2.Response:
         captured["headers"] = {k.lower() for k in request.headers}
-        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+        return httpx2.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
 
     desc = ProviderDescriptor(id="p", base_url="https://example.test/v1", model="m")
-    respx.post("https://example.test/v1/chat/completions").mock(side_effect=handler)
-    async with httpx.AsyncClient() as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         provider = OpenAiCompatibleProvider(desc, client)
         await provider.complete(ChatRequest(system="s", user="u"), deadline=9999999999)
     assert "x-imladris-depth" not in captured["headers"]
 
 
 @pytest.mark.asyncio
-@respx.mock
 async def test_openai_provider_sends_messages_verbatim_when_present():
     captured = {}
 
-    def handler(request):
+    def handler(request: httpx2.Request) -> httpx2.Response:
         captured["body"] = json.loads(request.content.decode("utf-8"))
-        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+        return httpx2.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
 
     desc = ProviderDescriptor(id="p", base_url="https://example.test/v1", model="m")
-    respx.post("https://example.test/v1/chat/completions").mock(side_effect=handler)
-    async with httpx.AsyncClient() as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         provider = OpenAiCompatibleProvider(desc, client)
         await provider.complete(
             ChatRequest(
@@ -176,3 +176,57 @@ async def test_openai_provider_sends_messages_verbatim_when_present():
         {"role": "assistant", "content": "answer"},
         {"role": "user", "content": "new"},
     ]
+
+
+@pytest.mark.asyncio
+async def test_openai_provider_coerces_null_token_usage_to_zero():
+    payloads = iter(
+        [
+            {
+                "id": "c1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "m",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok-null"}}],
+                "usage": {
+                    "prompt_tokens": None,
+                    "completion_tokens": None,
+                    "total_tokens": None,
+                },
+            },
+            {
+                "id": "c2",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "m",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "ok-partial"}}
+                ],
+                "usage": {
+                    "prompt_tokens": 7,
+                    "completion_tokens": None,
+                    "total_tokens": 7,
+                },
+            },
+        ]
+    )
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        del request
+        return httpx2.Response(200, json=next(payloads))
+
+    desc = ProviderDescriptor(id="p", base_url="https://example.test/v1", model="m")
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        provider = OpenAiCompatibleProvider(desc, client)
+        first = await provider.complete(ChatRequest(system="s", user="u"), deadline=9999999999)
+        second = await provider.complete(ChatRequest(system="s", user="u"), deadline=9999999999)
+
+    assert first.status == "ok"
+    assert first.text == "ok-null"
+    assert first.usage.input == 0
+    assert first.usage.output == 0
+
+    assert second.status == "ok"
+    assert second.text == "ok-partial"
+    assert second.usage.input == 7
+    assert second.usage.output == 0

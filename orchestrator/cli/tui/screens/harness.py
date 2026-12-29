@@ -9,7 +9,6 @@ from textual.widgets import Button, Checkbox, Input, Static
 
 from orchestrator.cli.harness import (
     codex_tool_output_token_limit,
-    set_codex_tool_output_token_limit,
     wire_claude_code,
     wire_codex,
     wire_opencode,
@@ -62,25 +61,33 @@ class HarnessScreen(ArrowNavigationMixin, Screen[None]):
     def action_apply(self) -> None:
         try:
             codex_limit = self._codex_output_limit()
+            draft = self.app.draft
+            if draft is None:
+                self.app.refresh_dashboard_state()
+                draft = self.app.draft
+            if draft is not None and draft.source_path_invalid:
+                raise ValueError("cannot wire harnesses while explicit config path is invalid")
+            config_path = (
+                draft.source_path
+                if draft is not None and (draft.source_explicit or draft.source_path.exists())
+                else None
+            )
             if self.query_one(SEL_HARNESS_CLAUDE_CODE, Checkbox).value:
-                wire_claude_code(self.app.home, "global")
+                wire_claude_code(self.app.home, "global", config_path=config_path)
             if self.query_one("#harness-codex", Checkbox).value:
-                wire_codex(self.app.home)
-                if codex_limit is not None:
-                    set_codex_tool_output_token_limit(self.app.home, codex_limit)
+                wire_codex(
+                    self.app.home,
+                    config_path=config_path,
+                    tool_output_token_limit=codex_limit,
+                )
             if self.query_one("#harness-opencode", Checkbox).value:
-                wire_opencode(self.app.home)
+                wire_opencode(self.app.home, config_path=config_path)
         except Exception as exc:
             self.query_one("#harness-status", Static).update(str(exc))
             return
         self.app.refresh_dashboard_state()
         self._refresh_dashboard_widget()
         self.app.pop_screen()
-
-    def _refresh_dashboard_widget(self) -> None:
-        refresh = getattr(self._dashboard, "refresh_dashboard", None)
-        if refresh is not None:
-            refresh()
 
     def _codex_output_limit(self) -> int | None:
         value = self.query_one("#codex-output-limit", Input).value.strip()

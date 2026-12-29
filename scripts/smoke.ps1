@@ -26,10 +26,13 @@ async def main() -> None:
     async with Client(config) as client:
         names = sorted(t.name for t in await client.list_tools())
     print("tools:", names)
-    assert {"imladris", "imladris_status"} <= set(names), names
+    assert {"imladris", "imladris_status", "imladris_clear_sessions"} <= set(names), names
     print("stdio MCP surface OK")
 
 
 anyio.run(main)
 '@
 $code | & $py -
+if ($LASTEXITCODE -ne 0) {
+    exit $LASTEXITCODE
+}

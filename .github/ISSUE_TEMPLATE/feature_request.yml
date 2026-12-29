@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest an improvement to Imladris.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use fictional examples. Keep credentials, private URLs, prompts and session history out of public issues.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe a specific task and where you get stuck.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would a good result look like?
+      description: Give an example of the command, interaction or output you would like.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What have you tried so far?
+      description: Mention any workarounds and their limitations.

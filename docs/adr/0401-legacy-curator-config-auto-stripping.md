@@ -1,0 +1,5 @@
+# Auto-Strip Retired Curator and Anonymization Config Fields on Load
+
+After the 2026-06-19 removal of the curator pass, anonymization, and `include_raw` gate, `load_config()` runs `_strip_legacy_config(data, warn=True)` before `ImladrisConfig.model_validate()` to remove `defaults.curation_model`, `defaults.anonymize`, `defaults.include_raw`, `"curator"` entries inside `providers[].roles`, and `presets[].curation` while emitting a `UserWarning` listing the ignored fields, and every configuration model keeps `ConfigDict(extra="forbid")` so all other unknown keys still fail fast. Stripping only those known retired fields lets existing configuration files keep loading cleanly during migration without weakening typo detection on live fields; rejecting retired curator configs outright was rejected because it breaks existing operator configs, and relaxing `extra="forbid"` globally was rejected because misspelled configuration keys would silently fall back to defaults.
+
+Governs [Configuration](../specification/configuration/README.md), [Schema and discovery](../specification/configuration/schema-and-discovery.md), and `orchestrator/settings.py`.

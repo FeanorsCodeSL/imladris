@@ -1,54 +1,27 @@
-# Contributing
+# Contributing to Imladris
 
-Imladris is a Python + FastMCP project: a single `orchestrator/` package holding
-the deliberation engine and the FastMCP stdio server (`mcp_server.py`). See
-`docs/architecture/` for the design and current contracts.
+Use this guide to report a problem, set up a development checkout, or submit a pull request. Please follow the [code of conduct](CODE_OF_CONDUCT.md).
 
-## Setup
+## Report a problem or suggest a feature
 
-Use **Python 3.13** (`.python-version` targets the `3.13` minor series so Codex
-cloud `3.13.13` and newer local patch releases work). From the repo root:
+Search [existing issues](https://github.com/FeanorsCodeSL/imladris/issues) first. If you open a [new issue](https://github.com/FeanorsCodeSL/imladris/issues/new/choose), include a small example and explain what you expected. Replace real prompts, credentials, private URLs and session data with examples.
 
-```bash
-python -m venv .venv
-./.venv/bin/python -m pip install --upgrade pip
-./.venv/bin/python -m pip install -r orchestrator/requirements-dev.txt
+For suspected vulnerabilities, use the [private reporting process](SECURITY.md).
+
+## Set up a development checkout
+
+Fork the repository, clone your fork and create a branch from `main`. From the repository root, use [uv](https://docs.astral.sh/uv/) to prepare the Python 3.13 environment and run the offline suite. The tests use fake providers and need no API keys.
+
+```sh
+uv sync --locked --dev
+uv run python -m pytest
 ```
 
-## Checks
+To run a focused test while you work, pass a test path to pytest, for example `uv run python -m pytest orchestrator/tests/test_judge.py`.
 
-Run these before opening a change:
+## Submit a pull request
 
-```bash
-./.venv/bin/ruff check orchestrator           # lint
-./.venv/bin/ruff format --check orchestrator  # style gate (CI enforces this)
-./.venv/bin/python -m pytest                  # offline test suite
-```
-
-## Coding Style & Naming
-
-Python 3.13 style, 4-space indent, `snake_case` functions/modules, `PascalCase`
-classes, typed Pydantic request/response models. Keep provider, panel, and judge
-dependencies behind small `Protocol` interfaces (`interfaces.py`) so each stage stays
-testable with deterministic fakes. Match existing module style; avoid speculative
-abstractions.
-
-## Scope
-
-Keep changes surgical. Do not vendor third-party source or model weights.
-**Secrets never live in config or the repo** — providers reference an env var by
-name (`api_key_env`); keep token values only in `~/.imladris/.env` (0600), never
-in the config file.
-
-Keep changes covered by focused tests and update the architecture docs when a public
-contract changes.
-
-## Pull Requests
-
-Use short, imperative subjects such as `Harden judge JSON parsing` or
-`Add council sessions`. Summaries should state the user-facing behavior
-change, the commands run, any unimplemented assumptions, and any license or
-config impact.
-
-Do not commit, amend, or push unless the user explicitly asks. **Never add AI
-tools as authors or co-authors.**
+1. Keep the change focused. Use the [implementation map](docs/specification/implementation.md) to find the owning code and [engineering conventions](docs/specification/engineering/README.md#conventions) for style and testing.
+2. Cover changed behavior with a regression test and update the [affected documentation](docs/DOCUMENTATION_GOVERNANCE.md#review-triggers). Keep [credentials](docs/specification/configuration/secrets-and-redaction.md) and local configuration out of the diff.
+3. Run the [local checks](docs/agents/verify.md#gate-1-deterministic-checks-reference), including `python scripts/docs/check_knowledge_base.py`. GitHub also runs the [CI workflow](.github/workflows/ci.yml) on Ubuntu and Windows.
+4. Open a pull request against `main`. Use the [pull request template](.github/PULL_REQUEST_TEMPLATE.md) to explain the impact, checks and any remaining uncertainty.

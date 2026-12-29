@@ -1,0 +1,37 @@
+name: Bug report
+description: Help us reproduce a problem in Imladris.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Omit API keys, private URLs, real prompts, configuration files and session history.
+        [Report a suspected vulnerability privately](https://github.com/FeanorsCodeSL/imladris/security/advisories/new).
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the Imladris version or commit, operating system, and coding assistant if relevant.
+      placeholder: v0.1.0, Windows 11, Codex
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce this?
+      description: List the steps and use sample data. Include how you installed Imladris if setup failed.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead?
+      description: Include the relevant error message after removing sensitive details.
+    validations:
+      required: true

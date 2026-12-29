@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-import httpx
+import httpx2
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
 from orchestrator.models import ChatRequest, ChatResult, TokenUsage
@@ -32,16 +32,16 @@ class OpenAiCompatibleProvider:
     """The single provider kind: an OpenAI-compatible ``/chat/completions`` call.
 
     Delegates the request + response parsing to the maintained ``openai`` async
-    client, sharing the panel's pooled ``httpx.AsyncClient``. The SDK's own retries
+    client, sharing the panel's pooled ``httpx2.AsyncClient``. The SDK's own retries
     are disabled (``max_retries=0``) so this loop remains the single owner of the
-    overall-deadline budget (plan §7, §8.3): it retries the transient statuses in
+    overall-deadline budget: it retries the transient statuses in
     ``_RETRYABLE_STATUSES`` (408/409/425/429) plus all ``>=500`` and
     connection/timeout errors with exponential backoff + jitter, treats every other
     4xx (auth/validation) as terminal, and records every failure as a structured
     error rather than raising into the batch.
     """
 
-    def __init__(self, descriptor: ProviderDescriptor, http_client: httpx.AsyncClient):
+    def __init__(self, descriptor: ProviderDescriptor, http_client: httpx2.AsyncClient):
         self.descriptor = descriptor
         self.client = http_client
         self.id = descriptor.id
@@ -120,7 +120,7 @@ class OpenAiCompatibleProvider:
             return _AttemptOutcome(result=self._err(message, started, attempts=attempts))
         except APIConnectionError as exc:
             return _AttemptOutcome(error=str(exc) or type(exc).__name__)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return _AttemptOutcome(
                 result=self._err(str(exc) or type(exc).__name__, started, attempts=attempts)
             )
@@ -131,7 +131,7 @@ class OpenAiCompatibleProvider:
         detail = exc.message
         try:
             detail = exc.response.text[:200]
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
         return f"HTTP {exc.status_code}: {detail}"
 
@@ -145,8 +145,8 @@ class OpenAiCompatibleProvider:
             text=(answer.content or "") if answer else "",
             finish_reason=choice.finish_reason if choice else None,
             usage=TokenUsage(
-                input=usage.prompt_tokens if usage else 0,
-                output=usage.completion_tokens if usage else 0,
+                input=(usage.prompt_tokens or 0) if usage else 0,
+                output=(usage.completion_tokens or 0) if usage else 0,
             ),
             latency_ms=int((time.perf_counter() - started) * 1000),
             attempts=attempts,

@@ -53,16 +53,56 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     $env:Path = "$env:USERPROFILE\.local\bin;$env:Path"
 }
 
-$toolBin = (& uv tool dir --bin).Trim()
+function Invoke-UvCapture {
+    param(
+        [Parameter(Mandatory)]
+        [string[]] $Arguments,
+        [switch] $AllowFailure
+    )
+
+    $prevErrorAction = $ErrorActionPreference
+    try {
+        if ($AllowFailure) {
+            $ErrorActionPreference = 'Continue'
+            $output = & uv @Arguments 2>$null
+        } else {
+            $output = & uv @Arguments
+        }
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevErrorAction
+    }
+
+    if ($exitCode -ne 0) {
+        if ($AllowFailure) {
+            return ''
+        }
+        throw "uv $($Arguments -join ' ') failed with exit code $exitCode."
+    }
+
+    if ($null -eq $output) {
+        return ''
+    }
+
+    return ($output | Out-String).Trim()
+}
+
+$toolBin = Invoke-UvCapture -Arguments @('tool', 'dir', '--bin') -AllowFailure
 if ($toolBin) {
     $env:Path = "$toolBin;$env:Path"
 }
 
-$pythonCmd = (& uv python find 3.13 2>$null).Trim()
+$pythonCmd = Invoke-UvCapture -Arguments @('python', 'find', '3.13') -AllowFailure
 if (-not $pythonCmd) {
     Write-Output 'Installing Python 3.13 with uv...'
-    uv python install 3.13
-    $pythonCmd = (& uv python find 3.13).Trim()
+    & uv python install 3.13
+    if ($LASTEXITCODE -ne 0) {
+        throw "uv python install 3.13 failed with exit code $LASTEXITCODE."
+    }
+    $pythonCmd = Invoke-UvCapture -Arguments @('python', 'find', '3.13')
+    if (-not $pythonCmd) {
+        throw 'uv python find 3.13 returned no interpreter after installation.'
+    }
 }
 
 Write-Output "Installing imladris from $packageSpec ..."
@@ -77,7 +117,10 @@ try {
 } catch {
     Write-Verbose "Could not clean imladris cache entry: $($_.Exception.Message)"
 }
-uv tool install --force --reinstall --refresh --python "$pythonCmd" "$packageSpec"
+& uv tool install --force --reinstall --refresh --python "$pythonCmd" "$packageSpec"
+if ($LASTEXITCODE -ne 0) {
+    throw "uv tool install failed with exit code $LASTEXITCODE."
+}
 try {
     uv tool update-shell | Out-Null
 } catch {
@@ -95,12 +138,23 @@ if (-not (Test-Path -LiteralPath $imladrisPath)) {
     throw "Installed imladris executable was not found at $imladrisPath."
 }
 
-& $imladrisPath --help *> $null
-if ($LASTEXITCODE -ne 0) {
-    $toolDir = (& uv tool dir).Trim()
-    $pyvenv = Join-Path $toolDir 'imladris\pyvenv.cfg'
-    Write-Error "Installed imladris did not launch. Inspect $pyvenv for the Python home used by uv."
-    exit $LASTEXITCODE
+$prevErrorAction = $ErrorActionPreference
+try {
+    $ErrorActionPreference = 'Continue'
+    & $imladrisPath --help *> $null
+    $helpExitCode = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevErrorAction
+}
+if ($helpExitCode -ne 0) {
+    $toolDir = Invoke-UvCapture -Arguments @('tool', 'dir') -AllowFailure
+    if ($toolDir) {
+        $pyvenv = Join-Path $toolDir 'imladris\pyvenv.cfg'
+        Write-Error "Installed imladris did not launch. Inspect $pyvenv for the Python home used by uv."
+    } else {
+        Write-Error 'Installed imladris did not launch.'
+    }
+    exit $helpExitCode
 }
 
 Write-Output ''

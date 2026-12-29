@@ -45,9 +45,13 @@ def estimate_cost(calls: Iterable[CostInput], pricing) -> dict:
             estimated += 1
         usd = (in_tok / 1_000_000) * price.input + (out_tok / 1_000_000) * price.output
         total += usd
-        entry = by_provider.setdefault(call.provider_id, {"usd": 0.0, "usage_source": source})
-        entry["usd"] = round(entry["usd"] + usd, 6)
-        entry["usage_source"] = source
+        entry = by_provider.get(call.provider_id)
+        if entry is None:
+            by_provider[call.provider_id] = {"usd": round(usd, 6), "usage_source": source}
+        else:
+            entry["usd"] = round(entry["usd"] + usd, 6)
+            if entry["usage_source"] != source:
+                entry["usage_source"] = "mixed"
     return {
         "usd": round(total, 6),
         "advisory": True,

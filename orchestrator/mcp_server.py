@@ -1,39 +1,75 @@
 from __future__ import annotations
 
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Annotated
 
+import httpx2
+import yaml
 from fastmcp import FastMCP
-from pydantic import Field, ValidationError
+from fastmcp.server.dependencies import get_context
+from pydantic import Field
 
 from orchestrator.models import DeliberateRequest, ReasoningEffort
 from orchestrator.observability import configure_logging
-from orchestrator.panel import failure_response, run_deliberation
-from orchestrator.sessions import clear_sessions
-from orchestrator.settings import load_config, load_env_file
+from orchestrator.panel import _NoOpCookieJar, failure_response, run_deliberation
+from orchestrator.sessions import clear_sessions_async
+from orchestrator.settings import load_config, load_env_file, safe_config_error
 
-mcp = FastMCP("imladris")
+
+@asynccontextmanager
+async def _lifespan(server: FastMCP):
+    del server
+    async with AsyncExitStack() as stack:
+        http_client = await stack.enter_async_context(
+            httpx2.AsyncClient(cookies=_NoOpCookieJar(), trust_env=True)
+        )
+        state: dict[str, object] = {
+            "http_client": http_client,
+            "local_http_client": None,
+            "stack": stack,
+        }
+        yield state
+
+
+mcp = FastMCP("imladris", lifespan=_lifespan)
+
+
+async def _active_http_clients() -> tuple[httpx2.AsyncClient | None, httpx2.AsyncClient | None]:
+    try:
+        ctx = get_context()
+    except RuntimeError:
+        return None, None
+    state = ctx.lifespan_context
+    http_client = state.get("http_client")
+    if http_client is None or getattr(http_client, "is_closed", False):
+        http_client = None
+    local_client = state.get("local_http_client")
+    if local_client is not None and getattr(local_client, "is_closed", False):
+        local_client = None
+    return http_client, local_client
+
+
+async def _ensure_local_http_client() -> httpx2.AsyncClient | None:
+    try:
+        ctx = get_context()
+    except RuntimeError:
+        return None
+    state = ctx.lifespan_context
+    local_client = state.get("local_http_client")
+    if local_client is not None and not getattr(local_client, "is_closed", False):
+        return local_client
+    stack = state.get("stack")
+    if not isinstance(stack, AsyncExitStack):
+        return None
+    local_client = await stack.enter_async_context(
+        httpx2.AsyncClient(cookies=_NoOpCookieJar(), trust_env=False)
+    )
+    state["local_http_client"] = local_client
+    return local_client
 
 
 def _safe_error(exc: Exception) -> str:
-    """Sanitize a request/config-load error before it crosses the tool boundary or is
-    logged.
-
-    A pydantic ``ValidationError`` renders its ``input_value`` — for a config-load
-    failure that is the whole config dict, including ``headers`` (which can carry an
-    ``Authorization`` secret) and ``api_key_env`` names; custom-validator ``msg`` text
-    embeds env-var names too. So we surface only the structurally-safe parts of each
-    error — its field location and type — never ``msg``, ``input``, or ``ctx`` (golden
-    rule: never return or log secrets)."""
-    if isinstance(exc, ValidationError):
-        parts = [
-            f"{'.'.join(str(p) for p in err.get('loc', ())) or '<root>'} "
-            f"({err.get('type', 'error')})"
-            for err in exc.errors()
-        ]
-        return "request or configuration is invalid: " + ("; ".join(parts) or "validation error")
-    if isinstance(exc, FileNotFoundError):
-        return "no Imladris configuration found"
-    return "failed to load Imladris configuration"
+    return safe_config_error(exc)
 
 
 @mcp.tool()
@@ -133,11 +169,22 @@ async def imladris(
             timeout_s=timeout_s,
         )
         config = load_config()
-    except (ValueError, FileNotFoundError) as exc:
+    except (ValueError, OSError, yaml.YAMLError) as exc:
         return failure_response(
             prompt, failure="unexpected_error", error=_safe_error(exc)
         ).model_dump()
-    return (await run_deliberation(req, config)).model_dump()
+    http_client, local_http_client = await _active_http_clients()
+    effective_preset = req.preset if req.preset is not None else config.defaults.preset
+    if effective_preset == "local-only" and local_http_client is None:
+        local_http_client = await _ensure_local_http_client()
+    return (
+        await run_deliberation(
+            req,
+            config,
+            http_client=http_client,
+            local_http_client=local_http_client,
+        )
+    ).model_dump()
 
 
 @mcp.tool()
@@ -147,7 +194,7 @@ async def imladris_clear_sessions(thread_id: str | None = None) -> dict:
     Pass a thread_id to clear one session, or omit it to clear all local session
     JSON files under ~/.imladris/sessions.
     """
-    return {"cleared": clear_sessions(thread_id=thread_id)}
+    return {"cleared": await clear_sessions_async(thread_id=thread_id)}
 
 
 @mcp.tool()
@@ -155,11 +202,11 @@ async def imladris_status() -> dict:
     """Return resolved non-secret config: presets, provider roles, per-provider egress
     (on-prem/off-prem), and advisory context-budget state. Performs no liveness probe.
 
-    Never returns secret values or ``api_key_env`` names (plan §6.2).
+    Never returns secret values or ``api_key_env`` names.
     """
     try:
         return load_config().safe_status()
-    except (ValueError, FileNotFoundError) as exc:
+    except (ValueError, OSError, yaml.YAMLError) as exc:
         return {"ok": False, "error": _safe_error(exc)}
 
 

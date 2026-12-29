@@ -1,0 +1,25 @@
+{
+  "checker_version": "1.0.0",
+  "user_facing": true,
+  "source_areas": [
+    "orchestrator/*",
+    "config",
+    "scripts/*",
+    ".agents/skills/*"
+  ],
+  "test_roots": [
+    "orchestrator/tests"
+  ],
+  "story_citation_patterns": [],
+  "external_state": [],
+  "history_homes": [
+    "docs/adr/**",
+    "CHANGELOG.md",
+    "plans/**"
+  ],
+  "excluded": [],
+  "generated": [
+    ".claude/skills/imladris-deliberate/SKILL.md"
+  ],
+  "ticket_key_pattern": null
+}

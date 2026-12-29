@@ -7,21 +7,33 @@ fetching is an explicit refresh path.
 
 from __future__ import annotations
 
+import functools
 import json
+import math
+import os
 import re
+import tempfile
+import threading
 import time
+from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
-import httpx
+import httpx2
+
+from orchestrator.settings import expand_user_path
 
 MODELSDEV_API_URL = "https://models.dev/api.json"
 OPENAI_COMPATIBLE_NPM_PACKAGES = frozenset(
     {
         "@ai-sdk/openai-compatible",
         "@ai-sdk/openai",
+        "@ai-sdk/deepseek",
+        "@ai-sdk/fireworks",
         "@ai-sdk/groq",
         "@ai-sdk/xai",
         "@ai-sdk/mistral",
@@ -35,6 +47,8 @@ OPENAI_COMPATIBLE_NPM_PACKAGES = frozenset(
 DEFAULT_CACHE_PATH = "~/.imladris/model-catalog-cache.json"
 CACHE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 _DATE_SUFFIX_RE = re.compile(r"-20\d{2}-\d{2}-\d{2}$")
+_MAX_CACHED_PATHS = 16
+CacheSignature = tuple[int, int] | None
 
 
 @dataclass(frozen=True)
@@ -121,11 +135,13 @@ def _coerce_context_window(raw: dict[str, Any]) -> int | None:
         "max_model_len",
     ):
         value = raw.get(key)
-        if value is None:
+        if value is None or isinstance(value, bool):
+            continue
+        if isinstance(value, float) and not math.isfinite(value):
             continue
         try:
             parsed = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if parsed > 0:
             return parsed
@@ -138,46 +154,177 @@ def _coerce_context_window(raw: dict[str, Any]) -> int | None:
     return None
 
 
-def load_seed_catalog() -> list[ModelMetadata]:
+@dataclass(frozen=True)
+class _DiskCacheEntry:
+    models: tuple[ModelMetadata, ...]
+    payload_updated_at: float | None
+
+
+@dataclass(frozen=True)
+class _BaseCatalogIndex:
+    by_provider: Mapping[str, Mapping[str, ModelMetadata]]
+    sorted_by_provider: Mapping[str, tuple[ModelMetadata, ...]]
+
+
+_EMPTY_DISK_ENTRY = _DiskCacheEntry(models=(), payload_updated_at=None)
+_CACHE_LOCK = threading.Lock()
+_DISK_CACHE: OrderedDict[Path, tuple[CacheSignature, _DiskCacheEntry]] = OrderedDict()
+_BASE_INDEX_CACHE: OrderedDict[Path, tuple[CacheSignature, _BaseCatalogIndex]] = OrderedDict()
+
+
+def _resolve_cache_target(path: str | Path) -> Path:
+    expanded = expand_user_path(path)
+    try:
+        return expanded.resolve()
+    except OSError:
+        return expanded
+
+
+def _stat_cache_target(target: Path) -> os.stat_result | None:
+    try:
+        return target.stat()
+    except OSError:
+        return None
+
+
+def _evict_cache_path(target: Path) -> None:
+    with _CACHE_LOCK:
+        _DISK_CACHE.pop(target, None)
+        _BASE_INDEX_CACHE.pop(target, None)
+
+
+def _store_bounded(cache: OrderedDict[Path, Any], key: Path, value: Any) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > _MAX_CACHED_PATHS:
+        cache.popitem(last=False)
+
+
+def _parse_payload_updated_at(payload: Any) -> float | None:
+    if not isinstance(payload, dict):
+        return None
+    try:
+        parsed = float(payload.get("updated_at"))
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed > 0 else None
+
+
+def _parse_disk_cache_file(target: Path) -> tuple[_DiskCacheEntry, bool]:
+    try:
+        raw_text = target.read_text(encoding="utf-8")
+    except OSError:
+        return _EMPTY_DISK_ENTRY, False
+    except UnicodeDecodeError:
+        return _EMPTY_DISK_ENTRY, True
+    try:
+        payload = json.loads(raw_text)
+    except ValueError:
+        return _EMPTY_DISK_ENTRY, True
+    models_raw = payload.get("models") if isinstance(payload, dict) else payload
+    if not isinstance(models_raw, list):
+        models: tuple[ModelMetadata, ...] = ()
+    else:
+        models = tuple(
+            model
+            for item in models_raw
+            if isinstance(item, dict)
+            for model in [_metadata_from_dict(item, source="cache")]
+            if model is not None
+        )
+    return (
+        _DiskCacheEntry(
+            models=models,
+            payload_updated_at=_parse_payload_updated_at(payload),
+        ),
+        True,
+    )
+
+
+def _get_disk_cache_entry(target: Path, signature: CacheSignature) -> tuple[_DiskCacheEntry, bool]:
+    if signature is None:
+        _evict_cache_path(target)
+        return _EMPTY_DISK_ENTRY, False
+    with _CACHE_LOCK:
+        cached = _DISK_CACHE.get(target)
+        if cached is not None and cached[0] == signature:
+            _DISK_CACHE.move_to_end(target)
+            return cached[1], True
+    entry, cacheable = _parse_disk_cache_file(target)
+    if cacheable:
+        with _CACHE_LOCK:
+            _store_bounded(_DISK_CACHE, target, (signature, entry))
+    return entry, cacheable
+
+
+@functools.lru_cache(maxsize=1)
+def _load_seed_catalog_cached() -> tuple[ModelMetadata, ...]:
     resource = files("orchestrator.data").joinpath("model_catalog_seed.json")
     data = json.loads(resource.read_text(encoding="utf-8"))
     models = data.get("models") if isinstance(data, dict) else None
     if not isinstance(models, list):
-        return []
-    return [
+        return ()
+    return tuple(
         model
         for item in models
         if isinstance(item, dict)
         for model in [_metadata_from_dict(item, source="seed")]
         if model is not None
-    ]
+    )
 
 
-def _read_cache_payload(path: str | Path = DEFAULT_CACHE_PATH) -> Any:
-    target = Path(path).expanduser()
-    if not target.exists():
-        return None
-    try:
-        return json.loads(target.read_text(encoding="utf-8"))
-    except Exception:
-        return None
+def load_seed_catalog() -> list[ModelMetadata]:
+    return list(_load_seed_catalog_cached())
 
 
-def _cache_updated_at(path: str | Path = DEFAULT_CACHE_PATH, payload: Any = None) -> float | None:
-    target = Path(path).expanduser()
-    if not target.exists():
-        return None
-    if isinstance(payload, dict):
-        try:
-            parsed = float(payload.get("updated_at"))
-        except (TypeError, ValueError):
-            parsed = 0
-        if parsed > 0:
-            return parsed
-    try:
-        return target.stat().st_mtime
-    except OSError:
-        return None
+def _build_base_catalog_index(
+    seed_models: tuple[ModelMetadata, ...],
+    disk_models: tuple[ModelMetadata, ...],
+) -> _BaseCatalogIndex:
+    by_provider_mut: dict[str, dict[str, ModelMetadata]] = {}
+    for catalog in (seed_models, disk_models):
+        for model in catalog:
+            provider_bucket = by_provider_mut.setdefault(model.provider_key, {})
+            provider_bucket[normalize_model_id(model.id)] = model
+
+    by_provider = MappingProxyType(
+        {provider_key: MappingProxyType(models) for provider_key, models in by_provider_mut.items()}
+    )
+    sorted_by_provider = MappingProxyType(
+        {
+            provider_key: tuple(models[norm_id] for norm_id in sorted(models))
+            for provider_key, models in by_provider_mut.items()
+        }
+    )
+    return _BaseCatalogIndex(
+        by_provider=by_provider,
+        sorted_by_provider=sorted_by_provider,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _seed_only_base_index() -> _BaseCatalogIndex:
+    return _build_base_catalog_index(_load_seed_catalog_cached(), ())
+
+
+def _get_base_catalog_index(path: str | Path = DEFAULT_CACHE_PATH) -> _BaseCatalogIndex:
+    target = _resolve_cache_target(path)
+    stat_result = _stat_cache_target(target)
+    if stat_result is None:
+        _evict_cache_path(target)
+        return _seed_only_base_index()
+    signature = (stat_result.st_mtime_ns, stat_result.st_size)
+    with _CACHE_LOCK:
+        cached = _BASE_INDEX_CACHE.get(target)
+        if cached is not None and cached[0] == signature:
+            _BASE_INDEX_CACHE.move_to_end(target)
+            return cached[1]
+    disk_entry, cacheable = _get_disk_cache_entry(target, signature)
+    index = _build_base_catalog_index(_load_seed_catalog_cached(), disk_entry.models)
+    if cacheable:
+        with _CACHE_LOCK:
+            _store_bounded(_BASE_INDEX_CACHE, target, (signature, index))
+    return index
 
 
 def cache_status(
@@ -186,42 +333,68 @@ def cache_status(
     max_age_seconds: int = CACHE_MAX_AGE_SECONDS,
     now: float | None = None,
 ) -> CacheStatus:
-    target = Path(path).expanduser()
-    payload = _read_cache_payload(target)
-    updated_at = _cache_updated_at(target, payload)
+    display_target = expand_user_path(path)
+    target = _resolve_cache_target(display_target)
+    stat_result = _stat_cache_target(target)
+    if stat_result is None:
+        _evict_cache_path(target)
+        return CacheStatus(
+            path=str(display_target),
+            exists=False,
+            updated_at=None,
+            age_seconds=None,
+            stale=False,
+        )
+    signature = (stat_result.st_mtime_ns, stat_result.st_size)
+    entry, _ = _get_disk_cache_entry(target, signature)
+    updated_at = entry.payload_updated_at
+    if updated_at is None:
+        updated_at = stat_result.st_mtime
     current = time.time() if now is None else now
-    age = None if updated_at is None else max(0.0, current - updated_at)
-    stale = bool(target.exists() and age is not None and age > max_age_seconds)
+    age = max(0.0, current - updated_at)
     return CacheStatus(
-        path=str(target),
-        exists=target.exists(),
+        path=str(display_target),
+        exists=True,
         updated_at=updated_at,
         age_seconds=age,
-        stale=stale,
+        stale=age > max_age_seconds,
     )
 
 
 def read_cache(path: str | Path = DEFAULT_CACHE_PATH) -> list[ModelMetadata]:
-    data = _read_cache_payload(path)
-    if data is None:
+    target = _resolve_cache_target(path)
+    stat_result = _stat_cache_target(target)
+    if stat_result is None:
+        _evict_cache_path(target)
         return []
-    models = data.get("models") if isinstance(data, dict) else data
-    if not isinstance(models, list):
-        return []
-    return [
-        model
-        for item in models
-        if isinstance(item, dict)
-        for model in [_metadata_from_dict(item, source="cache")]
-        if model is not None
-    ]
+    signature = (stat_result.st_mtime_ns, stat_result.st_size)
+    entry, _ = _get_disk_cache_entry(target, signature)
+    return list(entry.models)
 
 
 def write_cache(models: list[ModelMetadata], path: str | Path = DEFAULT_CACHE_PATH) -> Path:
-    target = Path(path).expanduser()
+    target = expand_user_path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     payload = {"updated_at": time.time(), "models": [model.as_dict() for model in models]}
-    target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    serialized = json.dumps(payload, indent=2) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            handle.write(serialized)
+            tmp_path = Path(handle.name)
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+    _evict_cache_path(_resolve_cache_target(target))
     return target
 
 
@@ -241,8 +414,16 @@ def models_for_provider(
     cache_path: str | Path = DEFAULT_CACHE_PATH,
     overrides: list[ModelMetadata] | None = None,
 ) -> list[ModelMetadata]:
-    catalog = merge_catalogs(load_seed_catalog(), read_cache(cache_path), overrides or [])
-    return [model for model in catalog if model.provider_key == provider_key]
+    base_index = _get_base_catalog_index(cache_path)
+    if not overrides:
+        return list(base_index.sorted_by_provider.get(provider_key, ()))
+    provider_overrides = [model for model in overrides if model.provider_key == provider_key]
+    if not provider_overrides:
+        return list(base_index.sorted_by_provider.get(provider_key, ()))
+    merged = dict(base_index.by_provider.get(provider_key, {}))
+    for model in provider_overrides:
+        merged[normalize_model_id(model.id)] = model
+    return [merged[norm_id] for norm_id in sorted(merged)]
 
 
 def resolve_model_metadata(
@@ -253,24 +434,18 @@ def resolve_model_metadata(
     overrides: list[ModelMetadata] | None = None,
 ) -> ModelMetadata | None:
     wanted = normalize_model_id(model_id)
-    for model in models_for_provider(provider_key, cache_path=cache_path, overrides=overrides):
-        if normalize_model_id(model.id) == wanted:
-            return model
-    return None
-
-
-def metadata_from_provider_override(provider) -> ModelMetadata | None:
-    provider_key = getattr(provider, "catalog_key", None) or getattr(provider, "kind", None)
-    model = getattr(provider, "model", None)
-    context_window = getattr(provider, "context_window", None)
-    if not provider_key or not model or not context_window:
+    if overrides:
+        matched: ModelMetadata | None = None
+        for model in overrides:
+            if model.provider_key == provider_key and normalize_model_id(model.id) == wanted:
+                matched = model
+        if matched is not None:
+            return matched
+    base_index = _get_base_catalog_index(cache_path)
+    provider_models = base_index.by_provider.get(provider_key)
+    if not provider_models:
         return None
-    return ModelMetadata(
-        provider_key=str(provider_key),
-        id=str(model),
-        context_window=int(context_window),
-        source="override",
-    )
+    return provider_models.get(wanted)
 
 
 def fetch_live_model_metadata(
@@ -280,6 +455,7 @@ def fetch_live_model_metadata(
     token: str | None = None,
     headers: dict[str, str] | None = None,
     timeout_s: float = 15,
+    transport: httpx2.BaseTransport | None = None,
 ) -> list[ModelMetadata] | None:
     """Fetch ``GET {base_url}/models`` and parse best-effort metadata.
 
@@ -289,30 +465,30 @@ def fetch_live_model_metadata(
     if token:
         request_headers["Authorization"] = f"Bearer {token}"
     try:
-        response = httpx.get(
-            base_url.rstrip("/") + "/models",
-            headers=request_headers,
-            timeout=timeout_s,
-        )
-        response.raise_for_status()
-        data = response.json()
+        with httpx2.Client(timeout=timeout_s, transport=transport) as client:
+            response = client.get(
+                base_url.rstrip("/") + "/models",
+                headers=request_headers,
+            )
+            response.raise_for_status()
+            data = response.json()
+        items = data.get("data") if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            return None
+        parsed = [
+            model
+            for item in items
+            if isinstance(item, dict)
+            for model in [
+                _metadata_from_dict(
+                    {**item, "provider_key": provider_key, "source": "live"},
+                    source="live",
+                )
+            ]
+            if model is not None
+        ]
     except Exception:
         return None
-    items = data.get("data") if isinstance(data, dict) else data
-    if not isinstance(items, list):
-        return None
-    parsed = [
-        model
-        for item in items
-        if isinstance(item, dict)
-        for model in [
-            _metadata_from_dict(
-                {"provider_key": provider_key, **item, "source": "live"},
-                source="live",
-            )
-        ]
-        if model is not None
-    ]
     return parsed or None
 
 
@@ -351,6 +527,7 @@ def fetch_modelsdev_catalog(
     *,
     url: str = MODELSDEV_API_URL,
     timeout_s: float = 15,
+    transport: httpx2.BaseTransport | None = None,
 ) -> list[ModelMetadata] | None:
     """Fetch models.dev ``api.json`` and return OpenAI-compatible model metadata.
 
@@ -358,57 +535,24 @@ def fetch_modelsdev_catalog(
     provider npm packages listed by models.dev.
     """
     try:
-        response = httpx.get(url, timeout=timeout_s)
-        response.raise_for_status()
-        data = response.json()
+        with httpx2.Client(timeout=timeout_s, transport=transport) as client:
+            response = client.get(url)
+            response.raise_for_status()
+            data = response.json()
+        if not isinstance(data, dict):
+            return None
+
+        parsed: list[ModelMetadata] = []
+        for provider_key, provider_data in data.items():
+            if not isinstance(provider_data, dict):
+                continue
+            npm = provider_data.get("npm")
+            if not isinstance(npm, str) or not npm_catalog_allowed(npm):
+                continue
+            parsed.extend(_models_from_provider(provider_key, provider_data))
     except Exception:
         return None
-    if not isinstance(data, dict):
-        return None
-
-    parsed: list[ModelMetadata] = []
-    for provider_key, provider_data in data.items():
-        if not isinstance(provider_data, dict):
-            continue
-        npm = provider_data.get("npm")
-        if not isinstance(npm, str) or not npm_catalog_allowed(npm):
-            continue
-        parsed.extend(_models_from_provider(provider_key, provider_data))
     return parsed or None
-
-
-def refresh_cache_from_live(
-    base_url: str,
-    *,
-    provider_key: str,
-    token: str | None = None,
-    headers: dict[str, str] | None = None,
-    cache_path: str | Path = DEFAULT_CACHE_PATH,
-) -> list[ModelMetadata] | None:
-    live = fetch_live_model_metadata(
-        base_url,
-        provider_key=provider_key,
-        token=token,
-        headers=headers,
-    )
-    if live is None:
-        return None
-    merged = merge_catalogs(read_cache(cache_path), live)
-    write_cache(merged, cache_path)
-    return live
-
-
-def refresh_cache_from_modelsdev(
-    *,
-    cache_path: str | Path = DEFAULT_CACHE_PATH,
-    url: str = MODELSDEV_API_URL,
-) -> list[ModelMetadata] | None:
-    live = fetch_modelsdev_catalog(url=url)
-    if live is None:
-        return None
-    merged = merge_catalogs(read_cache(cache_path), live)
-    write_cache(merged, cache_path)
-    return live
 
 
 def refresh_cache_if_stale(
@@ -418,6 +562,7 @@ def refresh_cache_if_stale(
     max_age_seconds: int = CACHE_MAX_AGE_SECONDS,
     force: bool = False,
     now: float | None = None,
+    transport: httpx2.BaseTransport | None = None,
 ) -> CatalogRefreshResult:
     status = cache_status(cache_path, max_age_seconds=max_age_seconds, now=now)
     cached = read_cache(cache_path)
@@ -428,7 +573,7 @@ def refresh_cache_if_stale(
             status=status,
         )
 
-    live = fetch_modelsdev_catalog(url=url)
+    live = fetch_modelsdev_catalog(url=url, transport=transport)
     if live is None:
         return CatalogRefreshResult(
             refreshed=False,

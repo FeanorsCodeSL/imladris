@@ -1,4 +1,4 @@
-"""Shared keyboard navigation helpers for TUI form screens."""
+"""Shared keyboard navigation and dashboard-refresh helpers for TUI form screens."""
 
 from __future__ import annotations
 
@@ -25,8 +25,10 @@ class ArrowNavigationMixin:
             return
         self._arrow_screen().focus_previous()
 
-    def focus_first_field(self) -> None:
-        self._arrow_screen().focus_next()
+    def _refresh_dashboard_widget(self) -> None:
+        refresh = getattr(getattr(self, "_dashboard", None), "refresh_dashboard", None)
+        if refresh is not None:
+            refresh()
 
     def _move_expanded_select(self, direction: str) -> bool:
         focused = self._arrow_screen().app.focused

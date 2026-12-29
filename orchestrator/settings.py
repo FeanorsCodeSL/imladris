@@ -3,49 +3,173 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import stat
 import warnings
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
+import httpx2
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 Role = Literal["panel", "judge"]
 ContextWindowSource = Literal["override", "endpoint", "modelsdev", "unknown"]
+
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_HEX_LABEL_RE = re.compile(r"^0x[0-9a-f]+$")
+
+
+def _has_valid_authority(netloc: str) -> bool:
+    hostport = netloc.rsplit("@", 1)[-1]
+    if not hostport:
+        return False
+    if hostport.startswith("["):
+        if "]" not in hostport:
+            return False
+        _, rest = hostport.split("]", 1)
+        if not rest:
+            return True
+        if not rest.startswith(":"):
+            return False
+        raw_port = rest[1:]
+    else:
+        if "[" in hostport or "]" in hostport:
+            return False
+        if ":" not in hostport:
+            return True
+        if hostport.count(":") > 1:
+            return False
+        raw_host, raw_port = hostport.split(":", 1)
+        if not raw_host:
+            return False
+    if not raw_port:
+        return True
+    return raw_port.isascii() and raw_port.isdigit() and 1 <= int(raw_port) <= 65535
+
+
+def _is_valid_dns_hostname(host: str) -> bool:
+    if not host or len(host) > 253 or host.startswith(".") or ".." in host:
+        return False
+    labels = host.split(".")
+    if not all(_HOST_LABEL_RE.fullmatch(label) for label in labels):
+        return False
+    last = labels[-1]
+    return not (last.isdigit() or _HEX_LABEL_RE.fullmatch(last))
+
+
+def _parse_http_base_url(base_url: str) -> tuple[str, str] | None:
+    if (
+        not isinstance(base_url, str)
+        or not base_url
+        or "\\" in base_url
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in base_url)
+    ):
+        return None
+    try:
+        split = urlsplit(base_url)
+        split_scheme = split.scheme.lower()
+        split_port = split.port
+        split_host = split.hostname
+    except ValueError:
+        return None
+    if (
+        split_scheme not in {"http", "https"}
+        or not split_host
+        or not _has_valid_authority(split.netloc)
+        or (split_port is not None and not (1 <= split_port <= 65535))
+    ):
+        return None
+    try:
+        parsed = httpx2.URL(base_url)
+        raw_host = parsed.raw_host.decode("ascii").lower()
+        port = parsed.port
+    except (httpx2.InvalidURL, UnicodeDecodeError, ValueError):
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme != split_scheme or not raw_host:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    try:
+        ipaddress.ip_address(raw_host)
+        return scheme, raw_host
+    except ValueError:
+        pass
+    if ":" in raw_host or "[" in raw_host or "]" in raw_host:
+        return None
+    canonical = raw_host[:-1] if raw_host.endswith(".") else raw_host
+    if not _is_valid_dns_hostname(canonical):
+        return None
+    return scheme, raw_host
+
+
+def _is_valid_env_var_name(name: str) -> bool:
+    return not (
+        not name
+        or "=" in name
+        or "\x00" in name
+        or name.startswith("#")
+        or any(ch.isspace() for ch in name)
+        or len(f"{name}x".splitlines()) > 1
+    )
 
 
 def is_local_base_url(base_url: str) -> bool:
     """True when ``base_url`` points at this host or the LAN (on-prem): loopback,
     a private IP, a single-label intranet hostname, or a ``.local``/``.internal``
-    domain. Used for sovereignty egress disclosure and the keyless-remote warning;
-    never decides anything secret-related."""
-    host = (urlparse(base_url).hostname or "").lower()
-    if not host or host == "localhost":
+    domain. Fails closed on malformed, schemeless, or non-HTTP(S) URLs. Used for
+    sovereignty egress disclosure and the keyless-remote warning; never decides
+    anything secret-related."""
+    parsed = _parse_http_base_url(base_url)
+    if parsed is None:
+        return False
+    _, host = parsed
+    is_fqdn = host.endswith(".")
+    canonical = host[:-1] if is_fqdn else host
+    if canonical == "localhost":
         return True
     try:
-        ip = ipaddress.ip_address(host)
+        ip = ipaddress.ip_address(canonical)
         return ip.is_loopback or ip.is_private
     except ValueError:
         pass
-    if "." not in host:
+    if not is_fqdn and "." not in host:
         return True
-    return host.endswith(".local") or host.endswith(".internal")
+    return canonical.endswith(".local") or canonical.endswith(".internal")
+
+
+def expand_user_path(path: str | Path) -> Path:
+    """Expand ``~`` with an explicit HOME override when one is present."""
+    raw = os.fspath(path)
+    if raw == "~":
+        return Path(os.environ.get("HOME") or Path.home())
+    if raw.startswith("~/") or raw.startswith("~\\"):
+        home = os.environ.get("HOME")
+        if home:
+            return Path(home) / raw[2:].lstrip("/\\")
+    return Path(path).expanduser()
 
 
 class Defaults(BaseModel):
     model_config = ConfigDict(extra="forbid")
     preset: str | None = None
     analysis_model: str | None = None
-    timeout_s: float = 90
-    max_depth: int = 1
-    max_tokens: int | None = 1024
-    temperature: float = 0.2
+    timeout_s: float = Field(default=90, gt=0, allow_inf_nan=False)
+    max_depth: int = Field(default=1, ge=1)
+    max_tokens: int | None = Field(default=1024, ge=1)
+    temperature: float = Field(default=0.2, ge=0, le=2, allow_inf_nan=False)
     budget_warning_ratio: float = Field(default=0.75, gt=0, lt=1)
     budget_error_ratio: float = Field(default=0.9, gt=0, le=1)
     session_max_turns: int = Field(default=12, ge=1)
+
+    @model_validator(mode="after")
+    def validate_budget_ratios(self) -> Defaults:
+        if self.budget_warning_ratio >= self.budget_error_ratio:
+            raise ValueError("budget_warning_ratio must be less than budget_error_ratio")
+        return self
 
 
 class ProviderDescriptor(BaseModel):
@@ -62,8 +186,22 @@ class ProviderDescriptor(BaseModel):
     enabled: bool = True
     api_key_env: str | None = None
     headers: dict[str, str] = Field(default_factory=dict)
-    timeout_s: float = 60
-    max_retries: int = 1
+    timeout_s: float = Field(default=60, gt=0, allow_inf_nan=False)
+    max_retries: int = Field(default=1, ge=0)
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, value: str) -> str:
+        if _parse_http_base_url(value) is None:
+            raise ValueError("base_url must be a valid http(s) URL with a host")
+        return value
+
+    @field_validator("api_key_env")
+    @classmethod
+    def validate_api_key_env(cls, value: str | None) -> str | None:
+        if value is not None and not _is_valid_env_var_name(value):
+            raise ValueError("api_key_env must be null or a valid environment variable name")
+        return value
 
     @property
     def api_key(self) -> str | None:
@@ -78,8 +216,8 @@ class Preset(BaseModel):
 
 class Price(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    input: float = Field(default=0, alias="in")
-    output: float = Field(default=0, alias="out")
+    input: float = Field(default=0, alias="in", ge=0, allow_inf_nan=False)
+    output: float = Field(default=0, alias="out", ge=0, allow_inf_nan=False)
 
 
 def _require_role(
@@ -106,7 +244,7 @@ def _warn_keyless_remote_providers(enabled: dict[str, ProviderDescriptor]) -> No
     a clear local config error. Keyless local/LAN endpoints (vLLM, etc.)
     are legitimate and never warned."""
     for p in enabled.values():
-        if p.api_key_env is None and not is_local_base_url(p.base_url):
+        if not p.api_key_env and not is_local_base_url(p.base_url):
             warnings.warn(
                 f"provider {p.id!r} targets a remote base_url with no api_key_env; "
                 "a cloud endpoint will receive 'Authorization: Bearer none' (likely 401)",
@@ -128,6 +266,16 @@ def _validate_preset(name: str, preset: Preset, enabled: dict[str, ProviderDescr
     if non_panel:
         raise ValueError(f"preset {name} references non-panel providers: {non_panel}")
     _require_role(enabled, preset.analysis, "judge", f"preset {name} analysis")
+    if name == "local-only":
+        remote_panel = [pid for pid in preset.panel if not is_local_base_url(enabled[pid].base_url)]
+        if remote_panel:
+            raise ValueError(
+                f"preset local-only references non-local panel providers: {remote_panel}"
+            )
+        if preset.analysis is not None and not is_local_base_url(enabled[preset.analysis].base_url):
+            raise ValueError(
+                f"preset local-only analysis references non-local provider: {preset.analysis!r}"
+            )
 
 
 class ImladrisConfig(BaseModel):
@@ -149,6 +297,8 @@ class ImladrisConfig(BaseModel):
         _warn_keyless_remote_providers(enabled)
         self._warn_unknown_pricing_keys()
         _require_role(enabled, self.defaults.analysis_model, "judge", "defaults.analysis_model")
+        if self.defaults.preset is not None and self.defaults.preset not in self.presets:
+            raise ValueError(f"defaults.preset references unknown preset: {self.defaults.preset!r}")
         for name, preset in self.presets.items():
             _validate_preset(name, preset, enabled)
         return self
@@ -168,7 +318,7 @@ class ImladrisConfig(BaseModel):
         """Non-secret config snapshot.
 
         Never leaks secret values or ``api_key_env`` *names*; reports only whether a
-        provider requires a secret (plan §6.2, §14). The ``budget`` block holds
+        provider requires a secret. The ``budget`` block holds
         **advisory** context-budget estimates computed for *enabled* providers; this
         reads the on-disk model-catalog cache (no network) and so can vary with cache
         freshness.
@@ -176,7 +326,7 @@ class ImladrisConfig(BaseModel):
 
         def provider_view(p: ProviderDescriptor) -> dict:
             data = {k: v for k, v in p.model_dump().items() if k != "api_key_env"}
-            data["requires_secret"] = p.api_key_env is not None
+            data["requires_secret"] = bool(p.api_key_env)
             data["egress"] = "on-prem" if is_local_base_url(p.base_url) else "off-prem"
             data["headers"] = sorted(p.headers)
             return data
@@ -209,21 +359,36 @@ class ImladrisConfig(BaseModel):
         }
 
 
-def _resolve_path(path: str | None) -> Path:
-    home = Path.home()
-    candidates = [
-        path,
-        os.environ.get("IMLADRIS_CONFIG"),
+def _resolve_path(path: str | Path | None) -> Path:
+    if path is not None:
+        raw_path = os.fspath(path)
+        if not raw_path.strip():
+            raise FileNotFoundError("No Imladris config found")
+        candidate = expand_user_path(raw_path)
+        if candidate.exists():
+            return candidate
+        raise FileNotFoundError(f"Imladris config not found: {candidate}")
+
+    env_path = os.environ.get("IMLADRIS_CONFIG")
+    if env_path:
+        if not env_path.strip():
+            raise FileNotFoundError("No Imladris config found")
+        candidate = expand_user_path(env_path)
+        if candidate.exists():
+            return candidate
+        raise FileNotFoundError(f"Imladris config not found: {candidate}")
+
+    for item in (
         "./imladris.json",
         "./imladris.yaml",
         "./imladris.yml",
-        str(home / ".imladris/config.json"),
-        str(home / ".imladris/config.yaml"),
-        str(home / ".imladris/config.yml"),
-    ]
-    for item in candidates:
-        if item and Path(item).exists():
-            return Path(item)
+        "~/.imladris/config.json",
+        "~/.imladris/config.yaml",
+        "~/.imladris/config.yml",
+    ):
+        candidate = expand_user_path(item)
+        if candidate.exists():
+            return candidate
     raise FileNotFoundError("No Imladris config found")
 
 
@@ -277,7 +442,7 @@ def _strip_legacy_config(data: Any, *, warn: bool = False) -> Any:
     return stripped
 
 
-def load_config(path: str | None = None) -> ImladrisConfig:
+def load_config(path: str | Path | None = None) -> ImladrisConfig:
     resolved = _resolve_path(path)
     text = resolved.read_text(encoding="utf-8")
     if resolved.suffix.lower() == ".json":
@@ -287,22 +452,69 @@ def load_config(path: str | None = None) -> ImladrisConfig:
     return ImladrisConfig.model_validate(_strip_legacy_config(data, warn=True))
 
 
+def safe_config_error(exc: Exception) -> str:
+    """Sanitize a request/config-load error before exposing or logging it."""
+    if isinstance(exc, ValidationError):
+        parts = [
+            f"{'.'.join(str(p) for p in err.get('loc', ())) or '<root>'} "
+            f"({err.get('type', 'error')})"
+            for err in exc.errors()
+        ]
+        return "request or configuration is invalid: " + ("; ".join(parts) or "validation error")
+    if isinstance(exc, FileNotFoundError):
+        return "no Imladris configuration found"
+    return "failed to load Imladris configuration"
+
+
+def _parse_literal_quoted(value: str, quote: str) -> str | None:
+    end = value.find(quote, 1)
+    if end != -1:
+        rest = value[end + 1 :].strip()
+        if not rest or rest.startswith("#"):
+            return value[1:end]
+    if len(value) >= 2 and value[-1] == quote:
+        return value[1:-1]
+    return None
+
+
 def _parse_env_line(line: str) -> tuple[str, str] | None:
     """Parse one ``.env`` line into ``(key, value)``, or ``None`` to skip it."""
-    if not line or line.startswith("#") or "=" not in line:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#") or "=" not in stripped:
         return None
-    key, _, value = line.partition("=")
+    key, _, value = stripped.partition("=")
     key = key.strip()
     if key.startswith("export "):
         key = key[len("export ") :].strip()
     if not key:
         return None
     value = value.strip()
-    if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
-        value = value[1:-1]
-    elif "#" in value:
+    if value.startswith("'"):
+        parsed = _parse_literal_quoted(value, "'")
+        if parsed is not None:
+            return key, parsed
+    elif value.startswith('"'):
+        parsed = _parse_literal_quoted(value, '"')
+        if parsed is not None:
+            return key, parsed
+    if "#" in value:
         value = value.split("#", 1)[0].strip()
     return key, value
+
+
+def parse_env_file(path: str | Path) -> dict[str, str]:
+    """Parse a ``.env`` file into a key/value mapping; missing files return ``{}``."""
+    target = expand_user_path(path)
+    values: dict[str, str] = {}
+    if not target.exists():
+        return values
+    for raw in target.read_text(encoding="utf-8").splitlines():
+        parsed = _parse_env_line(raw)
+        if parsed is None:
+            continue
+        key, value = parsed
+        values[key] = value
+    return values
 
 
 def _mode_is_group_or_other_readable(mode: int) -> bool:
@@ -329,18 +541,14 @@ def load_env_file(path: str | Path | None = None) -> None:
     """Load ``~/.imladris/.env`` into the environment without overriding set vars.
 
     Tiny stdlib loader (no new dependency): tolerates a missing file, ignores blank
-    lines and ``#`` comments, accepts an optional ``export`` prefix, and unwraps a
-    single layer of matching single/double quotes. Existing environment variables
-    win — already-exported secrets are never clobbered (plan §10).
+    lines and ``#`` comments, accepts an optional ``export`` prefix, and unwraps
+    matching single/double quotes while preserving legacy backslashes. Existing
+    environment variables win — already-exported secrets are never clobbered.
     """
-    target = Path(path) if path is not None else Path.home() / ".imladris/.env"
+    target = expand_user_path(path if path is not None else "~/.imladris/.env")
     if not target.exists():
         return
     _warn_if_env_permissive(target)
-    for raw in target.read_text(encoding="utf-8").splitlines():
-        parsed = _parse_env_line(raw.strip())
-        if parsed is None:
-            continue
-        key, value = parsed
+    for key, value in parse_env_file(target).items():
         if key not in os.environ:
             os.environ[key] = value

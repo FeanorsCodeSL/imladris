@@ -1,15 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import http.cookiejar
 import re
 import time
+from contextlib import AsyncExitStack
+from dataclasses import dataclass
+from time import monotonic
 
-import httpx
+import httpx2
 
-from orchestrator.budget import BudgetEstimate, classify_budget, estimate_provider_budget
+from orchestrator.budget import (
+    BudgetEstimate,
+    classify_budget,
+    estimate_provider_budget,
+    resolve_provider_context_window,
+)
 from orchestrator.costing import CostInput, estimate_cost
+from orchestrator.interfaces import ChatProvider
 from orchestrator.judge import JudgeOutcome, build_judge_user, run_deliberation_judge
-from orchestrator.model_catalog import metadata_from_provider_override, resolve_model_metadata
 from orchestrator.models import (
     ChatRequest,
     ChatResult,
@@ -29,6 +38,7 @@ from orchestrator.sessions import (
     session_lock,
     write_session,
 )
+from orchestrator.settings import ImladrisConfig, ProviderDescriptor, is_local_base_url
 
 SYSTEM = "Answer independently and thoroughly. Do not refer to other panelists."
 
@@ -38,6 +48,54 @@ log = get_logger("imladris.panel")
 
 _FAILURE_PRIORITY = ("insufficient_credits", "rate_limited", "all_panels_failed")
 _HTTP_CODE_RE = re.compile(r"\bHTTP (\d{3})\b")
+
+
+class _NoOpCookieJar(http.cookiejar.CookieJar):
+    def set_cookie(self, cookie):
+        return None
+
+    def extract_cookies(self, response, request):
+        return None
+
+    def add_cookie_header(self, request):
+        return None
+
+
+def build_async_http_client(*, trust_env: bool = True) -> httpx2.AsyncClient:
+    return httpx2.AsyncClient(cookies=_NoOpCookieJar(), trust_env=trust_env)
+
+
+def _transport_uses_proxy(transport: object) -> bool:
+    if not isinstance(transport, httpx2.AsyncHTTPTransport):
+        return False
+    pool = getattr(transport, "_pool", None)
+    return pool is not None and type(pool).__name__.endswith("Proxy")
+
+
+def _validate_local_only_client(client: httpx2.AsyncClient, *, param: str) -> httpx2.AsyncClient:
+    transport = getattr(client, "_transport", None)
+    mounts = getattr(client, "_mounts", {}) or {}
+    transports = [transport, *mounts.values()]
+    has_network_transport = any(isinstance(item, httpx2.AsyncHTTPTransport) for item in transports)
+    if not has_network_transport:
+        return client
+    if client.trust_env or any(_transport_uses_proxy(item) for item in transports):
+        raise ValueError(
+            f"preset 'local-only' requires {param} to disable proxy environment inheritance "
+            "(trust_env=False) and configure no proxy transports"
+        )
+    return client
+
+
+def _resolve_local_only_client(
+    local_http_client: httpx2.AsyncClient | None,
+    http_client: httpx2.AsyncClient | None,
+) -> httpx2.AsyncClient | None:
+    if local_http_client is not None:
+        return _validate_local_only_client(local_http_client, param="local_http_client")
+    if http_client is not None:
+        return _validate_local_only_client(http_client, param="http_client")
+    return None
 
 
 def _classify_one(error: str) -> str:
@@ -77,6 +135,33 @@ def _log_error_kind(error: str | None) -> str | None:
     if "connection" in text:
         return "connection_error"
     return "provider_error"
+
+
+def _log_judge_error_kind(error: str | None) -> str | None:
+    if not error:
+        return None
+    code_match = _HTTP_CODE_RE.search(error)
+    if code_match:
+        return f"HTTP {code_match.group(1)}"
+    text = error.lower()
+    if "overall deadline exceeded" in text:
+        return "deadline_exceeded"
+    if "timeout" in text:
+        return "timeout"
+    if "connection" in text:
+        return "connection_error"
+    if "malformed json" in text:
+        return "malformed_json"
+    if "schema error" in text:
+        return "schema_error"
+    if (
+        "judge-role" in text
+        or "not an enabled provider" in text
+        or "no analysis provider" in text
+        or "no successful panel answers" in text
+    ):
+        return "config_error"
+    return "judge_error"
 
 
 def failure_response(
@@ -143,25 +228,9 @@ def _resolve_panel(request: DeliberateRequest, config, preset) -> list[str]:
     return ids
 
 
-def _provider_catalog_key(provider) -> str:
-    return provider.catalog_key or provider.kind
-
-
-def _context_window_for(provider) -> int | None:
-    if provider.context_window:
-        return provider.context_window
-    if provider.resolved_context_window:
-        return provider.resolved_context_window
-    metadata = resolve_model_metadata(_provider_catalog_key(provider), provider.model)
-    if metadata is not None:
-        return metadata.context_window
-    override = metadata_from_provider_override(provider)
-    return override.context_window if override else None
-
-
 def _budget_meta(
     request: DeliberateRequest,
-    config,
+    config: ImladrisConfig,
     panel_ids: list[str],
     *,
     session_estimates: dict[str, int] | None = None,
@@ -171,7 +240,7 @@ def _budget_meta(
     budgets = []
     for pid in panel_ids:
         provider = provider_desc[pid]
-        context_window = _context_window_for(provider)
+        context_window = resolve_provider_context_window(provider)
         if session_estimates is not None and pid in session_estimates:
             state, ratio = classify_budget(
                 session_estimates[pid],
@@ -248,13 +317,83 @@ def _render(resp: DeliberationResponse) -> str:
     return "\n".join(lines)
 
 
-def _resolve_analysis_id(request: DeliberateRequest, preset, config) -> str | None:
+def _resolve_analysis_id(request: DeliberateRequest, preset, config: ImladrisConfig) -> str | None:
     return request.analysis_model or (
         (preset.analysis if preset else None) or config.defaults.analysis_model
     )
 
 
-def _resolve_analysis_provider(analysis_id: str | None, provider_desc, client):
+@dataclass(frozen=True)
+class _ResolvedPlan:
+    preset_name: str | None
+    panel_ids: list[str]
+    analysis_id: str | None
+
+
+def _resolve_plan(
+    request: DeliberateRequest,
+    config: ImladrisConfig,
+    provider_desc: dict[str, ProviderDescriptor],
+) -> _ResolvedPlan:
+    preset_name = request.preset if request.preset is not None else config.defaults.preset
+    preset = None
+    if preset_name is not None:
+        preset = config.presets.get(preset_name)
+        if preset is None:
+            raise ValueError(f"unknown preset: {preset_name!r}")
+    panel_ids = _resolve_panel(request, config, preset)
+    analysis_id = _resolve_analysis_id(request, preset, config)
+    if preset_name == "local-only":
+        remote_panel = [
+            pid for pid in panel_ids if not is_local_base_url(provider_desc[pid].base_url)
+        ]
+        if remote_panel:
+            raise ValueError(
+                f"preset 'local-only' forbids off-prem panel providers: {remote_panel}"
+            )
+        if analysis_id is not None:
+            analysis_desc = provider_desc.get(analysis_id)
+            if analysis_desc is not None and not is_local_base_url(analysis_desc.base_url):
+                raise ValueError(
+                    f"preset 'local-only' forbids off-prem analysis_model: {analysis_id!r}"
+                )
+    return _ResolvedPlan(
+        preset_name=preset_name,
+        panel_ids=panel_ids,
+        analysis_id=analysis_id,
+    )
+
+
+def _preflight(
+    request: DeliberateRequest,
+    config: ImladrisConfig,
+) -> tuple[_ResolvedPlan | None, DeliberationResponse | None]:
+    if request.depth >= config.defaults.max_depth:
+        return None, failure_response(
+            request.prompt,
+            failure="fusion_invocation_capped",
+            error="max recursion depth exceeded",
+            depth=request.depth,
+            thread_id=request.thread_id,
+        )
+    provider_desc = config.provider_map()
+    try:
+        return _resolve_plan(request, config, provider_desc), None
+    except ValueError as exc:
+        return None, failure_response(
+            request.prompt,
+            failure="unexpected_error",
+            error=str(exc),
+            depth=request.depth,
+            thread_id=request.thread_id,
+        )
+
+
+def _resolve_analysis_provider(
+    analysis_id: str | None,
+    provider_desc: dict[str, ProviderDescriptor],
+    client: httpx2.AsyncClient,
+) -> tuple[ChatProvider | None, str | None]:
     """Resolve the judge provider for ``analysis_id``, enforcing enablement **and**
     the ``judge`` role before building it.
 
@@ -296,9 +435,9 @@ def _apply_cost(meta: dict, calls: list[CostInput], pricing) -> None:
 
 def _build_chat_requests(
     request: DeliberateRequest,
-    config,
-    providers,
-    provider_desc,
+    config: ImladrisConfig,
+    providers: list[ChatProvider],
+    provider_desc: dict[str, ProviderDescriptor],
     session: dict | None,
 ) -> tuple[dict[str, ChatRequest], dict[str, bool], dict[str, int]]:
     user = _compose_user(request.prompt, request.context)
@@ -320,7 +459,7 @@ def _build_chat_requests(
                 prompt=request.prompt,
                 context=request.context,
                 max_history_turns=config.defaults.session_max_turns,
-                context_window=_context_window_for(provider_config),
+                context_window=resolve_provider_context_window(provider_config),
                 expected_output_tokens=expected_output,
                 warning_ratio=config.defaults.budget_warning_ratio,
             )
@@ -340,16 +479,18 @@ def _build_chat_requests(
     return chat_requests, compacted_by_provider, session_estimates
 
 
-async def _call_provider(provider, chat_request: ChatRequest, deadline: float) -> ChatResult:
+async def _call_provider(
+    provider: ChatProvider, chat_request: ChatRequest, deadline: float
+) -> ChatResult:
     try:
-        remaining = deadline - time.monotonic()
+        remaining = deadline - monotonic()
         if remaining <= 0:
             raise TimeoutError("overall deadline exceeded")
         return await asyncio.wait_for(
             provider.complete(chat_request, deadline=deadline),
             timeout=remaining,
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return ChatResult(
             provider_id=provider.id,
             model=getattr(provider, "model", ""),
@@ -358,80 +499,113 @@ async def _call_provider(provider, chat_request: ChatRequest, deadline: float) -
         )
 
 
-async def run_deliberation(request: DeliberateRequest, config) -> DeliberationResponse:
+async def run_deliberation(
+    request: DeliberateRequest,
+    config: ImladrisConfig,
+    *,
+    http_client: httpx2.AsyncClient | None = None,
+    local_http_client: httpx2.AsyncClient | None = None,
+) -> DeliberationResponse:
+    plan, failure = _preflight(request, config)
+    if failure is not None or plan is None:
+        return failure
+    if plan.preset_name == "local-only":
+        _resolve_local_only_client(local_http_client, http_client)
     if request.thread_id:
         async with session_lock(request.thread_id):
             session_warning = None
+            prior_answer_applied = False
             try:
                 session = load_session(request.thread_id)
-            except Exception as exc:  # noqa: BLE001
+                prior_answer_applied = apply_prior_answer(session, request.prior_answer)
+            except Exception as exc:
                 session = {"thread_id": request.thread_id, "turns": []}
                 session_warning = f"session load failed: {type(exc).__name__}"
-            apply_prior_answer(session, request.prior_answer)
-            response = await _run_deliberation(request, config, session=session)
+            response = await _run_deliberation(
+                request,
+                config,
+                session=session,
+                http_client=http_client,
+                local_http_client=local_http_client,
+                plan=plan,
+            )
             if session_warning:
                 response.meta["session_warning"] = session_warning
-            append_turn(
-                session,
-                prompt=request.prompt,
-                context=request.context,
-                raw_answers=response.raw_answers,
-                analysis=response.analysis,
-                compacted=response.compacted,
-            )
-            try:
-                write_session(session)
-            except Exception as exc:  # noqa: BLE001
-                response.meta["session_warning"] = (
-                    f"{response.meta.get('session_warning')}; " if session_warning else ""
-                ) + f"session write failed: {type(exc).__name__}"
+            should_write = prior_answer_applied
+            if response.meta.get("ok", 0) > 0:
+                append_turn(
+                    session,
+                    prompt=request.prompt,
+                    context=request.context,
+                    raw_answers=response.raw_answers,
+                    analysis=response.analysis,
+                    compacted=response.compacted,
+                )
+                should_write = True
+            if should_write:
+                try:
+                    write_session(session)
+                except Exception as exc:
+                    response.meta["session_warning"] = (
+                        f"{response.meta.get('session_warning')}; " if session_warning else ""
+                    ) + f"session write failed: {type(exc).__name__}"
             return response
-    return await _run_deliberation(request, config)
+    return await _run_deliberation(
+        request,
+        config,
+        http_client=http_client,
+        local_http_client=local_http_client,
+        plan=plan,
+    )
 
 
 async def _run_deliberation(
     request: DeliberateRequest,
-    config,
+    config: ImladrisConfig,
     *,
     session: dict | None = None,
+    http_client: httpx2.AsyncClient | None = None,
+    local_http_client: httpx2.AsyncClient | None = None,
+    plan: _ResolvedPlan | None = None,
 ) -> DeliberationResponse:
-    if request.depth >= config.defaults.max_depth:
-        return failure_response(
-            request.prompt,
-            failure="fusion_invocation_capped",
-            error="max recursion depth exceeded",
-            depth=request.depth,
-            thread_id=request.thread_id,
-        )
+    if plan is None:
+        plan, failure = _preflight(request, config)
+        if failure is not None or plan is None:
+            return failure
 
     started = time.perf_counter()
-    deadline = time.monotonic() + (request.timeout_s or config.defaults.timeout_s)
+    deadline = monotonic() + (request.timeout_s or config.defaults.timeout_s)
     provider_desc = config.provider_map()
-    try:
-        preset = config.presets.get(request.preset or config.defaults.preset or "")
-        panel_ids = _resolve_panel(request, config, preset)
-        analysis_id = _resolve_analysis_id(request, preset, config)
-    except ValueError as exc:
-        return failure_response(
-            request.prompt,
-            failure="unexpected_error",
-            error=str(exc),
-            depth=request.depth,
-            thread_id=request.thread_id,
-        )
+    panel_ids = plan.panel_ids
+    analysis_id = plan.analysis_id
 
     log.info(
         "deliberation.start",
         panel=panel_ids,
         analysis_model=analysis_id,
-        preset=request.preset or config.defaults.preset,
+        preset=plan.preset_name,
         depth=request.depth,
         session=bool(request.thread_id),
         prompt_chars=len(request.prompt),
     )
 
-    async with httpx.AsyncClient() as client:
-        providers = [build_provider(provider_desc[pid], client) for pid in panel_ids]
+    async with AsyncExitStack() as stack:
+        if plan.preset_name == "local-only":
+            validated_client = _resolve_local_only_client(local_http_client, http_client)
+            client = (
+                validated_client
+                if validated_client is not None
+                else await stack.enter_async_context(build_async_http_client(trust_env=False))
+            )
+        else:
+            client = (
+                http_client
+                if http_client is not None
+                else await stack.enter_async_context(build_async_http_client(trust_env=True))
+            )
+        providers: list[ChatProvider] = [
+            build_provider(provider_desc[pid], client) for pid in panel_ids
+        ]
         chat_requests, compacted_by_provider, session_estimates = _build_chat_requests(
             request, config, providers, provider_desc, session
         )
@@ -472,7 +646,7 @@ async def _run_deliberation(
             "panel_size": len(panel),
             "ok": len(ok_results),
             "failed": len(panel) - len(ok_results),
-            "preset": request.preset or config.defaults.preset,
+            "preset": plan.preset_name,
             "analysis_model": analysis_id,
             "budget": _budget_meta(
                 request,
@@ -491,7 +665,7 @@ async def _run_deliberation(
         if not ok_results:
             meta["failure"] = _classify_failure([r.error or "" for r in results])
             meta["error"] = "all panel providers failed"
-            _apply_cost(meta, [CostInput(r.provider_id, r.usage) for r in results], config.pricing)
+            _apply_cost(meta, [], config.pricing)
             resp = DeliberationResponse(
                 question=request.prompt,
                 thread_id=request.thread_id,
@@ -511,22 +685,27 @@ async def _run_deliberation(
         analysis_provider, judge_role_error = _resolve_analysis_provider(
             analysis_id, provider_desc, client
         )
+        judge_user = ""
         if judge_role_error:
             outcome = JudgeOutcome(analysis_error=judge_role_error)
         else:
+            if analysis_provider is not None:
+                judge_user = build_judge_user(request.prompt, raw)
             outcome = await run_deliberation_judge(
                 request.prompt,
                 raw,
                 analysis_provider,
                 deadline=deadline,
                 max_tokens=request.max_tokens or config.defaults.max_tokens,
+                judge_user=judge_user if analysis_provider is not None else None,
             )
+
+        meta["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
 
         if outcome.analysis_error:
             meta["judge_error"] = outcome.analysis_error
 
         panel_input = _compose_user(request.prompt, request.context)
-        judge_input = build_judge_user(request.prompt, raw)
         cost_calls = [
             CostInput(
                 r.provider_id,
@@ -536,7 +715,7 @@ async def _run_deliberation(
             )
             for r in ok_results
         ] + [
-            CostInput(pid, usage, input_text=judge_input, output_text=outcome.analysis_text)
+            CostInput(pid, usage, input_text=judge_user, output_text=outcome.analysis_text)
             for pid, usage in outcome.usages
         ]
         _apply_cost(meta, cost_calls, config.pricing)
@@ -544,7 +723,7 @@ async def _run_deliberation(
         log.info(
             "judge.result",
             analysis=outcome.analysis is not None,
-            judge_error=outcome.analysis_error,
+            judge_error_kind=_log_judge_error_kind(outcome.analysis_error),
         )
 
     log.info(
