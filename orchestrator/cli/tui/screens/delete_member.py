@@ -7,7 +7,7 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
 from textual.widgets import Button, Static
 
-from orchestrator.cli.config_ops import delete_member, persist, referenced_env_keys
+from orchestrator.cli.config_ops import delete_member, orphaned_env_keys, persist
 from orchestrator.cli.tui.screens.navigation import ARROW_NAV_BINDINGS, ArrowNavigationMixin
 
 
@@ -49,11 +49,8 @@ class DeleteMemberScreen(ArrowNavigationMixin, Screen[None]):
             self._set_status("config draft is not loaded")
             return
         try:
-            before_keys = {
-                provider.api_key_env for provider in draft.providers if provider.api_key_env
-            }
             after = delete_member(draft, self.member_id)
-            prune_keys = tuple(sorted(before_keys - referenced_env_keys(after)))
+            prune_keys = orphaned_env_keys(draft, after)
             persist(after, {}, draft.source_path, prune_keys, env_path=draft.env_path)
         except Exception as exc:
             self._set_status(str(exc))
@@ -78,8 +75,3 @@ class DeleteMemberScreen(ArrowNavigationMixin, Screen[None]):
 
     def _set_status(self, message: str) -> None:
         self.query_one("#delete-status", Static).update(message)
-
-    def _refresh_dashboard_widget(self) -> None:
-        refresh = getattr(self._dashboard, "refresh_dashboard", None)
-        if refresh is not None:
-            refresh()

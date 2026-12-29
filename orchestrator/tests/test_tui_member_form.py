@@ -4,9 +4,9 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 
+import httpx2
 import pytest
-import respx
-from httpx import Response
+from httpx2 import Response
 from textual.widgets import Input, Select, Static
 from textual.widgets._select import SelectOverlay
 
@@ -179,9 +179,9 @@ async def test_add_keyed_member_fetches_models_tests_connection_and_persists_tok
     monkeypatch.delenv("OPENAI_KEY", raising=False)
     config_path = tmp_path / "config.json"
 
-    with respx.mock(assert_all_called=False) as router:
-        router.get("https://api.openai.com/v1/models").mock(
-            return_value=Response(
+    def handler(request: httpx2.Request) -> Response:
+        if request.method == "GET" and str(request.url) == "https://api.openai.com/v1/models":
+            return Response(
                 200,
                 json={
                     "data": [
@@ -190,42 +190,45 @@ async def test_add_keyed_member_fetches_models_tests_connection_and_persists_tok
                     ]
                 },
             )
+        if (
+            request.method == "POST"
+            and str(request.url) == "https://api.openai.com/v1/chat/completions"
+        ):
+            return Response(200, json={"choices": []})
+        return Response(404)
+
+    app = ImladrisApp(
+        config_path=config_path,
+        home=tmp_path,
+        harness_status=_harness_status(),
+        http_transport=httpx2.MockTransport(handler),
+    )
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _open_add(app, pilot)
+
+        app.screen.query_one("#preset", Select).value = "openai"
+        await pilot.pause()
+        assert _field(app, "#base-url").value == "https://api.openai.com/v1"
+        assert _field(app, "#api-key-env").value == "OPENAI_API_KEY"
+        assert app.screen.query_one("#kind", Select).value == "openai"
+        _field(app, "#api-key-env").value = "OPENAI_KEY"
+        _field(app, "#member-id").value = "openai"
+        _field(app, "#token").value = "new-secret"
+
+        await pilot.click("#fetch-models")
+        await _wait_for(
+            pilot,
+            lambda: app.screen.query_one("#model-select", Select).value == "gpt-4o-mini",
+            "model select was not populated",
         )
-        router.post("https://api.openai.com/v1/chat/completions").mock(
-            return_value=Response(200, json={"choices": []})
-        )
+        assert "Loaded 2 models" in _status(app)
 
-        app = ImladrisApp(
-            config_path=config_path,
-            home=tmp_path,
-            harness_status=_harness_status(),
-        )
-        async with app.run_test(size=(120, 40)) as pilot:
-            await _open_add(app, pilot)
+        await pilot.click("#test-connection")
+        await _wait_for(pilot, lambda: "Connection: ok" in _status(app), "probe did not pass")
+        assert "new-secret" not in _status(app)
 
-            app.screen.query_one("#preset", Select).value = "openai"
-            await pilot.pause()
-            assert _field(app, "#base-url").value == "https://api.openai.com/v1"
-            assert _field(app, "#api-key-env").value == "OPENAI_API_KEY"
-            assert app.screen.query_one("#kind", Select).value == "openai"
-            _field(app, "#api-key-env").value = "OPENAI_KEY"
-            _field(app, "#member-id").value = "openai"
-            _field(app, "#token").value = "new-secret"
-
-            await pilot.click("#fetch-models")
-            await _wait_for(
-                pilot,
-                lambda: app.screen.query_one("#model-select", Select).value == "gpt-4o-mini",
-                "model select was not populated",
-            )
-            assert "Loaded 2 models" in _status(app)
-
-            await pilot.click("#test-connection")
-            await _wait_for(pilot, lambda: "Connection: ok" in _status(app), "probe did not pass")
-            assert "new-secret" not in _status(app)
-
-            await pilot.click("#save-member")
-            await pilot.pause()
+        await pilot.click("#save-member")
+        await pilot.pause()
 
     saved = _read_json(config_path)
     assert saved["providers"][0]["id"] == "openai"
@@ -414,27 +417,99 @@ async def test_probe_failure_falls_back_to_free_text_model_entry(tmp_path, monke
     monkeypatch.delenv("OPENAI_KEY", raising=False)
     config_path = tmp_path / "config.json"
 
-    with respx.mock(assert_all_called=False) as router:
-        router.get("https://api.openai.com/v1/models").mock(return_value=Response(500))
+    def handler(request: httpx2.Request) -> Response:
+        return Response(500)
 
-        app = ImladrisApp(
-            config_path=config_path,
-            home=tmp_path,
-            harness_status=_harness_status(),
+    app = ImladrisApp(
+        config_path=config_path,
+        home=tmp_path,
+        harness_status=_harness_status(),
+        http_transport=httpx2.MockTransport(handler),
+    )
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _open_add(app, pilot)
+        app.screen.query_one("#kind", Select).value = "openai"
+        _field(app, "#base-url").value = "https://api.openai.com/v1"
+        _field(app, "#api-key-env").value = "OPENAI_KEY"
+        _field(app, "#token").value = "secret"
+
+        await pilot.click("#fetch-models")
+        await _wait_for(
+            pilot,
+            lambda: "Model list unavailable" in _status(app),
+            "model-list fallback did not render",
         )
-        async with app.run_test(size=(120, 40)) as pilot:
-            await _open_add(app, pilot)
-            app.screen.query_one("#kind", Select).value = "openai"
-            _field(app, "#base-url").value = "https://api.openai.com/v1"
-            _field(app, "#api-key-env").value = "OPENAI_KEY"
-            _field(app, "#token").value = "secret"
 
-            await pilot.click("#fetch-models")
-            await _wait_for(
-                pilot,
-                lambda: "Model list unavailable" in _status(app),
-                "model-list fallback did not render",
-            )
+        assert app.screen.query_one("#model-select", Select).disabled is True
+        assert _field(app, "#model-input").disabled is False
 
-            assert app.screen.query_one("#model-select", Select).disabled is True
-            assert _field(app, "#model-input").disabled is False
+
+@pytest.mark.asyncio
+async def test_member_form_resolves_context_from_app_home_cache(tmp_path, monkeypatch):
+    from orchestrator.model_catalog import ModelMetadata, write_cache
+
+    env_home = tmp_path / "env-home"
+    app_home = tmp_path / "app-home"
+    env_home.mkdir()
+    app_home.mkdir()
+    monkeypatch.setenv("HOME", str(env_home))
+    write_cache(
+        [ModelMetadata("openai", "custom-cached-model", context_window=11111, source="cache")],
+        env_home / ".imladris" / "model-catalog-cache.json",
+    )
+    write_cache(
+        [ModelMetadata("openai", "custom-cached-model", context_window=77777, source="cache")],
+        app_home / ".imladris" / "model-catalog-cache.json",
+    )
+    config_path = app_home / "config.json"
+    _write_json(config_path, _config_data(model="custom-cached-model"))
+    env_path = app_home / ".imladris" / ".env"
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env_path.write_text("OPENAI_KEY=secret\n", encoding="utf-8")
+
+    app = ImladrisApp(config_path=config_path, home=app_home, harness_status=_harness_status())
+    async with app.run_test(size=(120, 40)) as pilot:
+        screen = await _open_edit(app, pilot)
+        screen._apply_resolved_context("custom-cached-model")
+        await pilot.pause()
+
+        assert screen._resolved_context_window == 77777
+        assert screen._context_window_source == "modelsdev"
+
+
+@pytest.mark.asyncio
+async def test_manual_override_over_resolved_window_sets_override_source_and_clears_cleanly(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("OPENAI_KEY", raising=False)
+    config_path = tmp_path / "config.json"
+    config = _config_data(model="gpt-4o")
+    config["providers"][0]["resolved_context_window"] = 65536
+    config["providers"][0]["context_window_source"] = "endpoint"
+    _write_json(config_path, config)
+    env_path = tmp_path / ".imladris" / ".env"
+    env_path.parent.mkdir(parents=True)
+    env_path.write_text("OPENAI_KEY=secret\n", encoding="utf-8")
+
+    app = ImladrisApp(config_path=config_path, home=tmp_path, harness_status=_harness_status())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _open_edit(app, pilot)
+        _field(app, "#context-window").value = "32768"
+        await pilot.click("#save-member")
+        await pilot.pause()
+
+        saved = _read_json(config_path)
+        assert saved["providers"][0]["context_window"] == 32768
+        assert saved["providers"][0]["resolved_context_window"] == 65536
+        assert saved["providers"][0]["context_window_source"] == "override"
+
+        await _open_edit(app, pilot)
+        _field(app, "#context-window").value = ""
+        await pilot.click("#save-member")
+        await pilot.pause()
+
+    cleared = _read_json(config_path)
+    assert "context_window" not in cleared["providers"][0]
+    assert cleared["providers"][0]["resolved_context_window"] == 65536
+    assert cleared["providers"][0]["context_window_source"] == "endpoint"

@@ -26,7 +26,7 @@ Call the **`imladris`** tool:
 - `analysis_model` — override which provider runs the analysis judge
 - `thread_id` — present means session mode; Imladris reads/writes the local
   `~/.imladris/sessions/<thread_id>.json` file and reconstructs `messages[]`
-- `prior_answer` — in session mode, pass your previously authored answer for this
+- `prior_answer` — in session mode, pass your prior authored answer for this
   thread so Imladris can store it as the assistant turn
 
 Inspect configuration and health with **`imladris_status`** (resolved roster, roles,

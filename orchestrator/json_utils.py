@@ -52,6 +52,6 @@ def parse_lenient(text: str) -> dict[str, Any] | None:
 def _loads_dict(candidate: str) -> dict[str, Any] | None:
     try:
         data = json.loads(candidate)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None

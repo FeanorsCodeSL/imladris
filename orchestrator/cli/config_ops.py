@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,13 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
-from orchestrator.cli.secrets import DEFAULT_ENV_PATH, expand_user_path, write_env
+from orchestrator.cli.secrets import (
+    DEFAULT_ENV_PATH,
+    expand_user_path,
+    render_env_text,
+    validate_env_entries,
+    write_env,
+)
 from orchestrator.settings import (
     Defaults,
     ImladrisConfig,
@@ -19,6 +26,8 @@ from orchestrator.settings import (
     Price,
     ProviderDescriptor,
     _strip_legacy_config,
+    is_local_base_url,
+    parse_env_file,
 )
 
 DEFAULT_DRAFT_TARGET = "~/.imladris/config.json"
@@ -52,6 +61,8 @@ class Draft:
     token_present: dict[str, bool] = field(default_factory=dict)
     parse_errors: list[ParseError] = field(default_factory=list)
     full_validation_error: str | None = None
+    source_explicit: bool = False
+    source_path_invalid: bool = False
 
     def to_config(self) -> ImladrisConfig:
         if self.parse_errors:
@@ -96,33 +107,26 @@ def _validation_message(exc: Exception) -> str:
 
 
 def _parse_env_file(path: str | Path = DEFAULT_ENV_PATH) -> dict[str, str]:
-    target = expand_user_path(path)
-    values: dict[str, str] = {}
-    if not target.exists():
-        return values
-    for raw in target.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key = key.strip()
-        if key.startswith("export "):
-            key = key[len("export ") :].strip()
-        if not key:
-            continue
-        value = value.strip()
-        if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
-            value = value[1:-1]
-        elif "#" in value:
-            value = value.split("#", 1)[0].strip()
-        values[key] = value
-    return values
+    return parse_env_file(path)
+
+
+def _env_key_id(key: str) -> str:
+    return key.upper() if os.name == "nt" else key
+
+
+def _merge_env_sources(env_file_values: dict[str, str]) -> dict[str, str]:
+    merged_by_id: dict[str, tuple[str, str]] = {}
+    for key, value in env_file_values.items():
+        key_id = _env_key_id(key)
+        if key_id not in merged_by_id:
+            merged_by_id[key_id] = (key, value)
+    for key, value in os.environ.items():
+        merged_by_id[_env_key_id(key)] = (key, value)
+    return {key: value for key, value in merged_by_id.values()}
 
 
 def _loaded_env(path: str | Path = DEFAULT_ENV_PATH) -> dict[str, str]:
-    values = _parse_env_file(path)
-    values.update(os.environ)
-    return values
+    return _merge_env_sources(_parse_env_file(path))
 
 
 def loaded_env_values(path: str | Path = DEFAULT_ENV_PATH) -> dict[str, str]:
@@ -130,16 +134,40 @@ def loaded_env_values(path: str | Path = DEFAULT_ENV_PATH) -> dict[str, str]:
     return _loaded_env(path)
 
 
-def _stage_environment(values: dict[str, str]) -> dict[str, str | object]:
-    previous: dict[str, str | object] = {}
-    for key, value in values.items():
-        previous[key] = os.environ.get(key, _MISSING)
-        os.environ[key] = value
+def _mapping_lookup(mapping: dict[str, str], key: str) -> str | None:
+    if key in mapping:
+        return mapping[key]
+    if os.name != "nt":
+        return None
+    target = _env_key_id(key)
+    for candidate_key, candidate_val in mapping.items():
+        if _env_key_id(candidate_key) == target:
+            return candidate_val
+    return None
+
+
+def lookup_env_value(mapping: dict[str, str], key: str) -> str | None:
+    """Look up an environment variable using platform-consistent key identity."""
+    return _mapping_lookup(mapping, key)
+
+
+def _stage_environment(values: dict[str, str]) -> dict[str, tuple[str, str | object]]:
+    previous: dict[str, tuple[str, str | object]] = {}
+    for key in values:
+        key_id = _env_key_id(key)
+        if key_id not in previous:
+            previous[key_id] = (key, os.environ.get(key, _MISSING))
+    try:
+        for key, value in values.items():
+            os.environ[key] = value
+    except Exception:
+        _restore_environment(previous)
+        raise
     return previous
 
 
-def _restore_environment(previous: dict[str, str | object]) -> None:
-    for key, value in previous.items():
+def _restore_environment(previous: dict[str, tuple[str, str | object]]) -> None:
+    for key, value in previous.values():
         if value is _MISSING:
             os.environ.pop(key, None)
         else:
@@ -151,34 +179,72 @@ def _validation_stage_values(
     *,
     env_path: str | Path = DEFAULT_ENV_PATH,
 ) -> dict[str, str]:
-    values = {
-        key: value for key, value in _parse_env_file(env_path).items() if key not in os.environ
-    }
-    values.update({key: value for key, value in (token_changes or {}).items() if key and value})
-    return values
+    existing_env_ids = {_env_key_id(key) for key in os.environ}
+    staged_by_id: dict[str, tuple[str, str]] = {}
+    for key, value in _parse_env_file(env_path).items():
+        key_id = _env_key_id(key)
+        if key_id not in existing_env_ids and key_id not in staged_by_id:
+            staged_by_id[key_id] = (key, value)
+    for key, value in (token_changes or {}).items():
+        if key and value:
+            staged_by_id[_env_key_id(key)] = (key, value)
+    return {key: value for key, value in staged_by_id.values()}
 
 
-def _resolve_draft_path(path: str | Path | None) -> Path:
+def _env_lookup(env_file_values: dict[str, str], key: str) -> str | None:
+    if os.name != "nt":
+        if key in os.environ:
+            return os.environ[key]
+        return env_file_values.get(key)
+    target = _env_key_id(key)
+    for env_key, env_val in os.environ.items():
+        if _env_key_id(env_key) == target:
+            return env_val
+    for file_key, file_val in env_file_values.items():
+        if _env_key_id(file_key) == target:
+            return file_val
+    return None
+
+
+def _resolve_draft_path(
+    path: str | Path | None,
+    *,
+    env_config: str | None = None,
+) -> tuple[Path, list[ParseError], bool, bool]:
     if path is not None:
-        explicit = expand_user_path(path)
-        return explicit
+        raw_path = os.fspath(path)
+        if not raw_path.strip():
+            return (
+                _default_target_path(),
+                [ParseError("config", "explicit config path must not be blank")],
+                True,
+                True,
+            )
+        return expand_user_path(raw_path), [], True, False
 
-    candidates = [
-        os.environ.get("IMLADRIS_CONFIG"),
+    raw_env = os.environ.get("IMLADRIS_CONFIG") if env_config is None else env_config
+    if raw_env:
+        if not raw_env.strip():
+            return (
+                _default_target_path(),
+                [ParseError("config", "IMLADRIS_CONFIG must not be whitespace-only")],
+                True,
+                True,
+            )
+        return expand_user_path(raw_env), [], True, False
+
+    for candidate in (
         "./imladris.json",
         "./imladris.yaml",
         "./imladris.yml",
         DEFAULT_DRAFT_TARGET,
         "~/.imladris/config.yaml",
         "~/.imladris/config.yml",
-    ]
-    for candidate in candidates:
-        if not candidate:
-            continue
+    ):
         resolved = expand_user_path(candidate)
         if resolved.exists():
-            return resolved
-    return _default_target_path()
+            return resolved, [], False, False
+    return _default_target_path(), [], False, False
 
 
 def _read_config_data(path: Path) -> tuple[dict[str, Any], list[ParseError]]:
@@ -302,7 +368,19 @@ def _preset_error(name: str, preset: Preset, enabled: dict[str, ProviderDescript
     ]
     if non_panel:
         return f"preset {name} references non-panel providers: {non_panel}"
-    return _role_error(enabled, preset.analysis, "judge", f"preset {name} analysis")
+    if error := _role_error(enabled, preset.analysis, "judge", f"preset {name} analysis"):
+        return error
+    if name == LOCAL_ONLY_PRESET:
+        remote_panel = [
+            provider_id
+            for provider_id in preset.panel
+            if not is_local_base_url(enabled[provider_id].base_url)
+        ]
+        if remote_panel:
+            return f"preset local-only references non-local panel providers: {remote_panel}"
+        if preset.analysis is not None and not is_local_base_url(enabled[preset.analysis].base_url):
+            return f"preset local-only analysis references non-local provider: {preset.analysis!r}"
+    return None
 
 
 def _full_validation_error_for_draft(
@@ -320,11 +398,13 @@ def _full_validation_error_for_draft(
         return "at least one provider must be enabled"
 
     for provider in enabled.values():
-        if provider.api_key_env and not loaded_env.get(provider.api_key_env):
+        if provider.api_key_env and not _mapping_lookup(loaded_env, provider.api_key_env):
             return f"missing environment variable {provider.api_key_env} for provider {provider.id}"
 
     if error := _role_error(enabled, defaults.analysis_model, "judge", "defaults.analysis_model"):
         return error
+    if defaults.preset is not None and defaults.preset not in presets:
+        return f"defaults.preset references unknown preset: {defaults.preset!r}"
     for name, preset in presets.items():
         if error := _preset_error(name, preset, enabled):
             return error
@@ -338,17 +418,31 @@ def load_draft(
     env_path: str | Path | None = None,
 ) -> Draft:
     """Load config rows without requiring full config validity."""
-    source_path = _resolve_draft_path(path)
     resolved_env_path = default_env_path() if env_path is None else expand_user_path(env_path)
+    env_file_values = _parse_env_file(resolved_env_path)
+    loaded_env = _merge_env_sources(env_file_values)
+    source_path, path_errors, source_explicit, source_path_invalid = _resolve_draft_path(
+        path,
+        env_config=_env_lookup(env_file_values, "IMLADRIS_CONFIG") or "",
+    )
+    if path_errors:
+        return Draft(
+            source_path=source_path,
+            env_path=resolved_env_path,
+            parse_errors=path_errors,
+            source_explicit=source_explicit,
+            source_path_invalid=source_path_invalid,
+        )
     data, parse_errors = _read_config_data(source_path)
     providers = _parse_providers(data, parse_errors)
     defaults = _parse_defaults(data, parse_errors)
     presets = _parse_presets(data, parse_errors)
     pricing = _parse_pricing(data, parse_errors)
 
-    loaded_env = _loaded_env(resolved_env_path)
     token_present = {
-        p.api_key_env: bool(loaded_env.get(p.api_key_env)) for p in providers if p.api_key_env
+        p.api_key_env: bool(_env_lookup(env_file_values, p.api_key_env))
+        for p in providers
+        if p.api_key_env
     }
 
     full_validation_error = None
@@ -367,10 +461,17 @@ def load_draft(
         token_present=token_present,
         parse_errors=parse_errors,
         full_validation_error=full_validation_error,
+        source_explicit=source_explicit,
+        source_path_invalid=source_path_invalid,
     )
 
 
-def compute_issues(draft: Draft, harness_status: dict[str, bool] | None = None) -> list[Issue]:
+def compute_issues(
+    draft: Draft,
+    harness_status: dict[str, bool] | None = None,
+    *,
+    include_env_names: bool = True,
+) -> list[Issue]:
     issues: list[Issue] = []
     enabled = {p.id: p for p in draft.providers if p.enabled}
 
@@ -391,20 +492,28 @@ def compute_issues(draft: Draft, harness_status: dict[str, bool] | None = None) 
             and provider.api_key_env
             and not draft.token_present.get(provider.api_key_env, False)
         ):
-            issues.append(
-                Issue(
-                    f"{provider.id}: token not set ({provider.api_key_env})",
-                    "Edit member",
-                )
+            label = (
+                f"{provider.id}: token not set ({provider.api_key_env})"
+                if include_env_names
+                else f"{provider.id}: token not set"
             )
+            issues.append(Issue(label, "Edit member"))
 
     for error in draft.parse_errors:
-        issues.append(Issue(f"Malformed {error.location}: {error.message}", "Manual config repair"))
+        label = (
+            f"Malformed {error.location}: {error.message}"
+            if include_env_names
+            else f"Malformed {error.location}"
+        )
+        issues.append(Issue(label, "Manual config repair"))
 
     if draft.full_validation_error:
-        issues.append(
-            Issue(f"Invalid config: {draft.full_validation_error}", "Manual config repair")
+        label = (
+            f"Invalid config: {draft.full_validation_error}"
+            if include_env_names
+            else "Invalid config (run `imladris` to inspect and repair)"
         )
+        issues.append(Issue(label, "Manual config repair"))
 
     if harness_status is not None and not any(harness_status.values()):
         issues.append(Issue("No harness wired", "Wire harnesses"))
@@ -501,13 +610,17 @@ def _carryover_presets(
     return presets
 
 
-def _keyless_role_holder(
+def _local_role_holder(
     enabled: dict[str, dict[str, Any]], provider_id: str | None, role: str
 ) -> bool:
     if provider_id is None:
         return False
     provider = enabled.get(provider_id)
-    return bool(provider and role in _roles(provider) and not provider.get("api_key_env"))
+    return bool(
+        provider
+        and role in _roles(provider)
+        and is_local_base_url(str(provider.get("base_url") or ""))
+    )
 
 
 def _regenerate_presets_data(data: dict[str, Any]) -> None:
@@ -524,19 +637,26 @@ def _regenerate_presets_data(data: dict[str, Any]) -> None:
             "analysis": analysis,
         }
 
-    keyless_panel = [
+    local_panel = [
         p["id"]
         for p in providers
-        if p.get("enabled", True) and "panel" in _roles(p) and not p.get("api_key_env")
+        if p.get("enabled", True)
+        and "panel" in _roles(p)
+        and is_local_base_url(str(p.get("base_url") or ""))
     ]
-    if keyless_panel and _keyless_role_holder(enabled, analysis, "judge"):
+    if local_panel and (analysis is None or _local_role_holder(enabled, analysis, "judge")):
         presets[LOCAL_ONLY_PRESET] = {
-            "panel": keyless_panel,
+            "panel": local_panel,
             "analysis": analysis,
         }
 
     default_preset = defaults.get("preset")
     if default_preset not in presets:
+        if default_preset == LOCAL_ONLY_PRESET:
+            raise ValueError(
+                "cannot remove or invalidate 'local-only' while defaults.preset is 'local-only'; "
+                "change defaults.preset first"
+            )
         defaults["preset"] = COUNCIL_PRESET if COUNCIL_PRESET in presets else None
 
     data["presets"] = presets
@@ -561,8 +681,9 @@ def _validate_mutation_data(
     data: dict[str, Any],
     *,
     token_changes: dict[str, str] | None = None,
+    env_path: str | Path = DEFAULT_ENV_PATH,
 ) -> ImladrisConfig:
-    staged = _stage_environment(_validation_stage_values(token_changes))
+    staged = _stage_environment(_validation_stage_values(token_changes, env_path=env_path))
     try:
         try:
             config = ImladrisConfig.model_validate(data)
@@ -574,18 +695,37 @@ def _validate_mutation_data(
         _restore_environment(staged)
 
 
+def _source_env_path(source: ConfigSource, env_path: str | Path | None = None) -> str | Path:
+    if env_path is not None:
+        return env_path
+    return source.env_path if isinstance(source, Draft) else DEFAULT_ENV_PATH
+
+
+def update_defaults(source: ConfigSource, **changes: Any) -> ImladrisConfig:
+    data = _data_from_source(source)
+    defaults = dict(data.get("defaults") or {})
+    defaults.update(changes)
+    data["defaults"] = defaults
+    return _validate_mutation_data(data, env_path=_source_env_path(source))
+
+
 def _finalize_mutation(
     data: dict[str, Any],
     *,
     token_changes: dict[str, str] | None = None,
+    env_path: str | Path = DEFAULT_ENV_PATH,
 ) -> ImladrisConfig:
     _regenerate_presets_data(data)
-    return _validate_mutation_data(data, token_changes=token_changes)
+    return _validate_mutation_data(data, token_changes=token_changes, env_path=env_path)
 
 
-def regenerate_presets(config: ImladrisConfig) -> ImladrisConfig:
+def regenerate_presets(
+    config: ConfigSource,
+    *,
+    env_path: str | Path | None = None,
+) -> ImladrisConfig:
     data = _data_from_source(config)
-    return _finalize_mutation(data)
+    return _finalize_mutation(data, env_path=_source_env_path(config, env_path))
 
 
 def add_member(
@@ -593,6 +733,7 @@ def add_member(
     member: ProviderDescriptor | dict[str, Any],
     *,
     token_changes: dict[str, str] | None = None,
+    env_path: str | Path | None = None,
 ) -> ImladrisConfig:
     data = _data_from_source(config)
     member_data = _provider_to_data(member)
@@ -608,7 +749,11 @@ def add_member(
         data["defaults"]["analysis_model"] = member_id
 
     data["providers"].append(member_data)
-    return _finalize_mutation(data, token_changes=token_changes)
+    return _finalize_mutation(
+        data,
+        token_changes=token_changes,
+        env_path=_source_env_path(config, env_path),
+    )
 
 
 def _rename_member_references(data: dict[str, Any], old_id: str, new_id: str) -> None:
@@ -636,10 +781,11 @@ def _apply_member_role_changes(data: dict[str, Any], provider: dict[str, Any], n
 
 
 def update_member(
-    config: ImladrisConfig,
+    config: ConfigSource,
     provider_id: str,
     *,
     token_changes: dict[str, str] | None = None,
+    env_path: str | Path | None = None,
     **changes: Any,
 ) -> ImladrisConfig:
     data = _data_from_source(config)
@@ -665,10 +811,19 @@ def update_member(
     if "roles" in changes:
         _apply_member_role_changes(data, provider, new_id)
 
-    return _finalize_mutation(data, token_changes=token_changes)
+    return _finalize_mutation(
+        data,
+        token_changes=token_changes,
+        env_path=_source_env_path(config, env_path),
+    )
 
 
-def delete_member(config: ConfigSource, provider_id: str) -> ImladrisConfig:
+def delete_member(
+    config: ConfigSource,
+    provider_id: str,
+    *,
+    env_path: str | Path | None = None,
+) -> ImladrisConfig:
     data = _data_from_source(config)
     provider = _find_provider_data(data, provider_id)
     enabled_panel = [
@@ -683,10 +838,15 @@ def delete_member(config: ConfigSource, provider_id: str) -> ImladrisConfig:
     for preset in (data.get("presets") or {}).values():
         _remove_preset_id(preset, provider_id)
 
-    return _finalize_mutation(data)
+    return _finalize_mutation(data, env_path=_source_env_path(config, env_path))
 
 
-def set_judge(config: ConfigSource, provider_id: str | None) -> ImladrisConfig:
+def set_judge(
+    config: ConfigSource,
+    provider_id: str | None,
+    *,
+    env_path: str | Path | None = None,
+) -> ImladrisConfig:
     data = _data_from_source(config)
     if provider_id is not None:
         provider = _find_provider_data(data, provider_id)
@@ -700,32 +860,72 @@ def set_judge(config: ConfigSource, provider_id: str | None) -> ImladrisConfig:
     data["defaults"]["analysis_model"] = provider_id
     if provider is not None:
         _set_roles(provider, [*_roles(provider), "judge"])
-    return _finalize_mutation(data)
+    return _finalize_mutation(data, env_path=_source_env_path(config, env_path))
 
 
-def set_panel(config: ConfigSource, provider_id: str, enabled: bool) -> ImladrisConfig:
+def set_panel(
+    config: ConfigSource,
+    provider_id: str,
+    enabled: bool,
+    *,
+    env_path: str | Path | None = None,
+) -> ImladrisConfig:
     data = _data_from_source(config)
     provider = _find_provider_data(data, provider_id)
     roles = [role for role in _roles(provider) if role != "panel"]
     if enabled:
         roles.insert(0, "panel")
     _set_roles(provider, roles)
-    return _finalize_mutation(data)
+    return _finalize_mutation(data, env_path=_source_env_path(config, env_path))
 
 
-def referenced_env_keys(config: ImladrisConfig) -> set[str]:
+def set_roles(
+    config: ConfigSource,
+    *,
+    judge_id: str | None,
+    panel_ids: Collection[str],
+    env_path: str | Path | None = None,
+) -> ImladrisConfig:
+    data = _data_from_source(config)
+    if judge_id is not None:
+        judge_provider = _find_provider_data(data, judge_id)
+        if not judge_provider.get("enabled", True):
+            raise ValueError(f"judge must be an enabled provider: {judge_id}")
+    else:
+        judge_provider = None
+
+    panel_set = set(panel_ids)
+    for provider_id in panel_set:
+        _find_provider_data(data, provider_id)
+
+    for item in data["providers"]:
+        roles = [role for role in _roles(item) if role not in {"panel", "judge"}]
+        if item.get("id") in panel_set:
+            roles.insert(0, "panel")
+        if item is judge_provider:
+            roles.append("judge")
+        _set_roles(item, roles)
+
+    data["defaults"]["analysis_model"] = judge_id
+    return _finalize_mutation(data, env_path=_source_env_path(config, env_path))
+
+
+def referenced_env_keys(config: ImladrisConfig | Draft) -> set[str]:
     return {p.api_key_env for p in config.providers if p.api_key_env}
 
 
 def orphaned_env_keys(
-    before: ImladrisConfig,
-    after: ImladrisConfig,
+    before: ImladrisConfig | Draft,
+    after: ImladrisConfig | Draft,
     candidates: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> tuple[str, ...]:
     before_keys = referenced_env_keys(before)
+    before_ids = {_env_key_id(key) for key in before_keys}
+    after_ids = {_env_key_id(key) for key in referenced_env_keys(after)}
     candidate_keys = set(candidates) if candidates is not None else before_keys
-    after_keys = referenced_env_keys(after)
-    return tuple(sorted(key for key in candidate_keys if key and key in before_keys - after_keys))
+    return tuple(
+        sorted(key for key in candidate_keys if key and _env_key_id(key) in before_ids - after_ids)
+    )
 
 
 def _token_update_with_token(
@@ -733,31 +933,41 @@ def _token_update_with_token(
 ) -> TokenUpdate:
     if not new_env:
         raise ValueError("api_key_env is required when a token is provided")
-    prune = [old_env] if (new_env != old_env and old_env) else []
+    prune = [old_env] if (old_env and _env_key_id(str(new_env)) != _env_key_id(old_env)) else []
     return TokenUpdate(changes={str(new_env): token}, prune_env_keys=tuple(prune))
 
 
 def _token_update_env_change(
-    old_env: str | None, new_env: str | None | object, loaded_env: dict[str, str] | None
+    old_env: str | None,
+    new_env: str | None | object,
+    loaded_env: dict[str, str] | None,
+    *,
+    env_path: str | Path = DEFAULT_ENV_PATH,
 ) -> TokenUpdate:
     changes: dict[str, str] = {}
     if new_env:
-        env = loaded_env if loaded_env is not None else _loaded_env()
-        if old_env and env.get(old_env):
-            changes[str(new_env)] = env[old_env]
+        env = loaded_env if loaded_env is not None else _loaded_env(env_path)
+        old_value = _mapping_lookup(env, old_env) if old_env else None
+        if old_env and old_value:
+            changes[str(new_env)] = old_value
         else:
             raise ValueError(f"token required for {new_env}")
-    prune = [old_env] if old_env else []
+    prune = (
+        [old_env]
+        if (old_env and (not new_env or _env_key_id(str(new_env)) != _env_key_id(old_env)))
+        else []
+    )
     return TokenUpdate(changes=changes, prune_env_keys=tuple(prune))
 
 
 def plan_token_update(
-    config: ImladrisConfig,
+    config: ImladrisConfig | Draft,
     provider_id: str,
     *,
     api_key_env: str | None | object = _UNCHANGED,
     token: str | None = None,
     loaded_env: dict[str, str] | None = None,
+    env_path: str | Path | None = None,
 ) -> TokenUpdate:
     provider = next((p for p in config.providers if p.id == provider_id), None)
     if provider is None:
@@ -769,8 +979,30 @@ def plan_token_update(
     if token:
         return _token_update_with_token(token, old_env, new_env)
     if new_env != old_env:
-        return _token_update_env_change(old_env, new_env, loaded_env)
+        return _token_update_env_change(
+            old_env,
+            new_env,
+            loaded_env,
+            env_path=_source_env_path(config, env_path),
+        )
     return TokenUpdate(changes={}, prune_env_keys=())
+
+
+def _snapshot_file(path: Path) -> bytes | None:
+    return path.read_bytes() if path.exists() else None
+
+
+def _restore_file_if_changed(path: Path, snapshot: bytes | None) -> None:
+    try:
+        if snapshot is None:
+            if path.exists():
+                path.unlink(missing_ok=True)
+            return
+        if path.exists() and path.read_bytes() == snapshot:
+            return
+        path.write_bytes(snapshot)
+    except OSError:
+        pass
 
 
 def persist(
@@ -781,6 +1013,7 @@ def persist(
     *,
     env_path: str | Path = DEFAULT_ENV_PATH,
 ) -> Path:
+    validate_env_entries(token_changes)
     token_values = {key: value for key, value in token_changes.items() if key and value}
     staged_values = _validation_stage_values(token_values, env_path=env_path)
     previous = _stage_environment(staged_values)
@@ -790,21 +1023,42 @@ def persist(
             _assert_config_ops_invariants(validated)
         except Exception as exc:
             raise ValueError(_validation_message(exc)) from exc
+
+        still_referenced_ids = {_env_key_id(key) for key in referenced_env_keys(validated)}
+        token_ids = {_env_key_id(key) for key in token_values}
+        effective_prune = [
+            key
+            for key in prune_env_keys
+            if key
+            and _env_key_id(key) not in still_referenced_ids
+            and _env_key_id(key) not in token_ids
+        ]
+        render_env_text(token_values, env_path, prune_keys=effective_prune)
+
+        from orchestrator.cli.config_writer import write_config
+
+        resolved_target = expand_user_path(target_path)
+        write_target = (
+            resolved_target.resolve(strict=False)
+            if resolved_target.is_symlink()
+            else resolved_target
+        )
+        backup_target = resolved_target.with_suffix(resolved_target.suffix + ".bak")
+        prior_target = _snapshot_file(write_target)
+        prior_backup = _snapshot_file(backup_target)
+        try:
+            target = write_config(validated, resolved_target)
+            write_env(token_values, env_path, prune_keys=effective_prune)
+        except Exception:
+            _restore_file_if_changed(write_target, prior_target)
+            _restore_file_if_changed(backup_target, prior_backup)
+            raise
     except Exception:
         _restore_environment(previous)
         raise
 
-    from orchestrator.cli.config_writer import write_config
-
-    target = write_config(validated, target_path)
-    still_referenced = referenced_env_keys(validated)
-    effective_prune = [
-        key
-        for key in prune_env_keys
-        if key and key not in still_referenced and key not in token_values
-    ]
-    write_env(token_values, env_path, prune_keys=effective_prune)
     for key in effective_prune:
-        if previous.get(key) is _MISSING:
+        prior = previous.get(_env_key_id(key))
+        if prior is not None and prior[1] is _MISSING:
             os.environ.pop(key, None)
     return target

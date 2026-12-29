@@ -306,7 +306,7 @@ async def test_dashboard_refresh_catalog_action_reports_status(tmp_path, monkeyp
     monkeypatch.setenv("HOME", str(tmp_path))
     config_path = tmp_path / "missing.json"
 
-    def fake_refresh(**kwargs):  # noqa: ARG001
+    def fake_refresh(**kwargs):
         return CatalogRefreshResult(
             refreshed=True,
             models=[ModelMetadata("openai", "gpt-4o", context_window=128000)],
@@ -463,3 +463,22 @@ def test_main_help_and_doctor_paths_remain_textual_free(tmp_path, monkeypatch, c
 
     assert main(["doctor"]) == 0
     assert "Imladris configuration" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_dashboard_display_path_honors_home_env_when_userprofile_differs(
+    tmp_path, monkeypatch
+):
+    custom_home = tmp_path / "custom-home"
+    other_profile = tmp_path / "user-profile"
+    custom_home.mkdir()
+    other_profile.mkdir()
+    monkeypatch.setenv("HOME", str(custom_home))
+    monkeypatch.setenv("USERPROFILE", str(other_profile))
+
+    app = ImladrisApp(config_path=custom_home / "missing.json", home=custom_home)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        assert (
+            app.screen._display_path(Path("~/.imladris/config.json")) == "~/.imladris/config.json"
+        )

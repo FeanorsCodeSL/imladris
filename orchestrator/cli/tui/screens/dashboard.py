@@ -17,8 +17,8 @@ from orchestrator.model_catalog import (
     CatalogRefreshResult,
     cache_status,
     refresh_cache_if_stale,
-    resolve_model_metadata,
 )
+from orchestrator.settings import expand_user_path
 
 BRAND_TITLE = "imladris"
 BRAND_SUBTITLE = "Council Configurator"
@@ -95,13 +95,16 @@ class DashboardScreen(Screen[None]):
 
         issues = self.app.issues
         width = self.size.width or 80
+        estimates = {
+            provider.id: self._budget_estimate(draft, provider) for provider in draft.providers
+        }
         self.query_one("#brand", Static).update(self._brand(width))
         self.query_one("#paths", Static).update(self._paths(draft))
         self.query_one(
             "#dashboard-main", Vertical
         ).border_title = f"{NODE} {self._roster_title(draft)} {NODE}"
-        self._populate_roster(draft, width)
-        self.query_one("#roles", Static).update(self._roles_summary(draft, width))
+        self._populate_roster(draft, width, estimates)
+        self.query_one("#roles", Static).update(self._roles_summary(draft, width, estimates))
         self.query_one("#issues", Static).update(self._issues_summary(issues))
         self.query_one(SEL_HARNESS, Static).update(self._harness_summary())
         self._populate_action_menu(draft)
@@ -189,7 +192,9 @@ class DashboardScreen(Screen[None]):
             return "Council (0) - none yet"
         return f"Council ({len(draft.providers)})"
 
-    def _populate_roster(self, draft: Draft, width: int) -> None:
+    def _populate_roster(
+        self, draft: Draft, width: int, estimates: dict[str, BudgetEstimate]
+    ) -> None:
         table = self.query_one(SEL_ROSTER, DataTable)
         table.clear(columns=True)
         table.cursor_type = "row"
@@ -197,6 +202,7 @@ class DashboardScreen(Screen[None]):
         model_limit = 24 if width < 100 else 42
         value_limit = 18 if width < 100 else 28
         for provider in draft.providers:
+            estimate = estimates[provider.id]
             env_var = provider.api_key_env or "- (keyless)"
             token = (
                 "-"
@@ -207,8 +213,8 @@ class DashboardScreen(Screen[None]):
                 self._truncate(provider.id, value_limit),
                 provider.kind,
                 self._truncate(provider.model, model_limit),
-                self._context_window(provider),
-                self._budget_label(self._budget_estimate(draft, provider)),
+                str(estimate.context_window) if estimate.context_window else "?",
+                self._budget_label(estimate),
                 self._truncate(env_var, value_limit),
                 token,
                 self._roles(provider.roles),
@@ -258,11 +264,11 @@ class DashboardScreen(Screen[None]):
     def _token_status(self, draft: Draft, key: str) -> str:
         return "set" if draft.token_present.get(key, False) else "missing"
 
-    def _roles_summary(self, draft: Draft, width: int) -> str:
+    def _roles_summary(self, draft: Draft, width: int, estimates: dict[str, BudgetEstimate]) -> str:
         return (
             f"{NODE} Roles    Judge = "
             f"{self._member_label(draft, draft.defaults.analysis_model, width)}"
-            f"    Budget = {self._budget_summary(draft)}"
+            f"    Budget = {self._budget_summary(draft, estimates)}"
         )
 
     def _member_label(self, draft: Draft, member_id: str | None, width: int) -> str:
@@ -298,7 +304,7 @@ class DashboardScreen(Screen[None]):
     def _display_path(self, path: Path) -> str:
         home = self.app.home
         try:
-            relative = path.expanduser().relative_to(home)
+            relative = expand_user_path(path).relative_to(home)
         except ValueError:
             return str(path)
         if str(relative) == ".":
@@ -311,16 +317,6 @@ class DashboardScreen(Screen[None]):
     def _yes_no(self, value: bool) -> str:
         return "yes" if value else "no"
 
-    def _context_window(self, provider) -> str:
-        if provider.context_window:
-            return str(provider.context_window)
-        if provider.resolved_context_window:
-            return str(provider.resolved_context_window)
-        metadata = resolve_model_metadata(provider.catalog_key or provider.kind, provider.model)
-        if metadata and metadata.context_window:
-            return str(metadata.context_window)
-        return "?"
-
     def _budget_estimate(self, draft: Draft, provider) -> BudgetEstimate:
         return estimate_provider_budget(
             provider,
@@ -329,6 +325,7 @@ class DashboardScreen(Screen[None]):
             expected_output_tokens=draft.defaults.max_tokens or 0,
             warning_ratio=draft.defaults.budget_warning_ratio,
             error_ratio=draft.defaults.budget_error_ratio,
+            cache_path=self._catalog_cache_path(),
         )
 
     def _budget_label(self, estimate: BudgetEstimate) -> str:
@@ -336,9 +333,8 @@ class DashboardScreen(Screen[None]):
             return "unknown"
         return f"{estimate.state} {int(estimate.ratio * 100)}%"
 
-    def _budget_summary(self, draft: Draft) -> str:
-        estimates = [self._budget_estimate(draft, provider) for provider in draft.providers]
-        state = self._worst_budget_state([estimate.state for estimate in estimates])
+    def _budget_summary(self, draft: Draft, estimates: dict[str, BudgetEstimate]) -> str:
+        state = self._worst_budget_state([estimate.state for estimate in estimates.values()])
         thresholds = (
             f"{int(draft.defaults.budget_warning_ratio * 100)}%"
             f"/{int(draft.defaults.budget_error_ratio * 100)}%"
@@ -443,7 +439,11 @@ class DashboardScreen(Screen[None]):
         self._catalog_status = f"{NODE} Catalog  refreshing..."
         self.query_one(SEL_HARNESS, Static).update(self._harness_summary())
         self.run_worker(
-            lambda: refresh_cache_if_stale(cache_path=self._catalog_cache_path(), force=True),
+            lambda: refresh_cache_if_stale(
+                cache_path=self._catalog_cache_path(),
+                force=True,
+                transport=self.app.http_transport,
+            ),
             name=CATALOG_WORKER,
             exclusive=True,
             thread=True,
@@ -456,7 +456,10 @@ class DashboardScreen(Screen[None]):
         self._catalog_status = f"{NODE} Catalog  stale; refreshing..."
         self.query_one(SEL_HARNESS, Static).update(self._harness_summary())
         self.run_worker(
-            lambda: refresh_cache_if_stale(cache_path=self._catalog_cache_path()),
+            lambda: refresh_cache_if_stale(
+                cache_path=self._catalog_cache_path(),
+                transport=self.app.http_transport,
+            ),
             name=CATALOG_WORKER,
             exclusive=True,
             thread=True,

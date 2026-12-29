@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, Literal
 
 from textual.app import ComposeResult
@@ -17,6 +18,7 @@ from orchestrator.cli.config_ops import (
     Draft,
     add_member,
     loaded_env_values,
+    lookup_env_value,
     persist,
     plan_token_update,
     update_member,
@@ -184,6 +186,7 @@ class MemberFormScreen(ArrowNavigationMixin, Screen[None]):
                 token,
                 headers,
                 provider_key=self._catalog_key(),
+                transport=self.app.http_transport,
             ),
             name=MODEL_WORKER,
             exclusive=True,
@@ -208,7 +211,13 @@ class MemberFormScreen(ArrowNavigationMixin, Screen[None]):
         token = self._probe_token()
         self._set_status("Testing connection...")
         self.run_worker(
-            lambda: probe.check_member(base_url, token, model, headers),
+            lambda: probe.check_member(
+                base_url,
+                token,
+                model,
+                headers,
+                transport=self.app.http_transport,
+            ),
             name=PROBE_WORKER,
             exclusive=True,
             thread=True,
@@ -267,6 +276,9 @@ class MemberFormScreen(ArrowNavigationMixin, Screen[None]):
         self.query_one("#timeout-s", Input).value = str(provider.timeout_s)
         self.query_one("#max-retries", Input).value = str(provider.max_retries)
         self.query_one("#enabled", Checkbox).value = provider.enabled
+        if provider.resolved_context_window is not None:
+            self._model_contexts[provider.model] = provider.resolved_context_window
+            self._model_context_sources[provider.model] = provider.context_window_source
         self._set_model_choices([provider.model], provider.model)
         self._set_manual_context_window(provider.context_window)
         self._set_resolved_context_window(
@@ -285,8 +297,24 @@ class MemberFormScreen(ArrowNavigationMixin, Screen[None]):
             raise ValueError("model is required")
         manual_context_window = self._optional_int(SEL_CONTEXT_WINDOW)
         context_window_source = self._context_window_source
-        if manual_context_window is not None and self._resolved_context_window is None:
+        if manual_context_window is not None:
             context_window_source = "override"
+        elif context_window_source == "override":
+            if self._resolved_context_window is None:
+                context_window_source = "unknown"
+            else:
+                metadata = resolve_model_metadata(
+                    self._catalog_key(),
+                    model,
+                    cache_path=self._catalog_cache_path(),
+                )
+                if (
+                    metadata is not None
+                    and metadata.context_window == self._resolved_context_window
+                ):
+                    context_window_source = self._source_from_metadata(metadata)
+                else:
+                    context_window_source = "endpoint"
         data = {
             "id": self._input(SEL_MEMBER_ID),
             "kind": self._select_value(SEL_KIND),
@@ -340,8 +368,9 @@ class MemberFormScreen(ArrowNavigationMixin, Screen[None]):
         )
         changes = dict(plan.changes)
         if not token and api_key_env and api_key_env not in changes:
-            if env.get(str(api_key_env)):
-                changes[str(api_key_env)] = env[str(api_key_env)]
+            existing_token = lookup_env_value(env, str(api_key_env))
+            if existing_token:
+                changes[str(api_key_env)] = existing_token
             elif enabled:
                 raise ValueError(f"token required for {api_key_env}")
         return changes, plan.prune_env_keys
@@ -357,8 +386,10 @@ class MemberFormScreen(ArrowNavigationMixin, Screen[None]):
             if not api_key_env:
                 raise ValueError("api_key_env is required when a token is provided")
             return {str(api_key_env): token}, ()
-        if api_key_env and env.get(str(api_key_env)):
-            return {str(api_key_env): env[str(api_key_env)]}, ()
+        if api_key_env:
+            existing_token = lookup_env_value(env, str(api_key_env))
+            if existing_token:
+                return {str(api_key_env): existing_token}, ()
         if enabled and api_key_env:
             raise ValueError(f"token required for {api_key_env}")
         return {}, ()
@@ -414,6 +445,9 @@ class MemberFormScreen(ArrowNavigationMixin, Screen[None]):
         selected_model = selected or models[0]
         self._apply_resolved_context(selected_model)
 
+    def _catalog_cache_path(self) -> Path:
+        return self.app.home / ".imladris" / "model-catalog-cache.json"
+
     def _apply_resolved_context(self, selected_model: str) -> None:
         if selected_model in self._model_contexts:
             self._set_resolved_context_window(
@@ -421,7 +455,11 @@ class MemberFormScreen(ArrowNavigationMixin, Screen[None]):
                 self._model_context_sources.get(selected_model, "endpoint"),
             )
         else:
-            metadata = resolve_model_metadata(self._catalog_key(), selected_model)
+            metadata = resolve_model_metadata(
+                self._catalog_key(),
+                selected_model,
+                cache_path=self._catalog_cache_path(),
+            )
             self._set_resolved_context_window(
                 metadata.context_window if metadata else None,
                 self._source_from_metadata(metadata) if metadata is not None else "unknown",
@@ -448,7 +486,7 @@ class MemberFormScreen(ArrowNavigationMixin, Screen[None]):
         api_key_env = self._input(SEL_API_KEY_ENV)
         draft = self._draft()
         env_path = draft.env_path if draft is not None else self.app.env_path
-        return loaded_env_values(env_path).get(api_key_env) if api_key_env else None
+        return lookup_env_value(loaded_env_values(env_path), api_key_env) if api_key_env else None
 
     def _headers(self) -> dict[str, str]:
         raw = self._input("#headers")
@@ -566,8 +604,3 @@ class MemberFormScreen(ArrowNavigationMixin, Screen[None]):
 
     def _set_status(self, message: str) -> None:
         self.query_one("#form-status", Static).update(message)
-
-    def _refresh_dashboard_widget(self) -> None:
-        refresh = getattr(self._dashboard, "refresh_dashboard", None)
-        if refresh is not None:
-            refresh()

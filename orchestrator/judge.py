@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
+from time import monotonic
 
+from orchestrator.interfaces import ChatProvider
 from orchestrator.json_utils import parse_lenient
 from orchestrator.models import Analysis, ChatRequest, RawAnswer, TokenUsage
 
@@ -45,21 +48,17 @@ def build_judge_user(question: str, answers: list[RawAnswer]) -> str:
 async def run_deliberation_judge(
     question: str,
     answers: list[RawAnswer],
-    analysis_provider,
+    analysis_provider: ChatProvider | None,
     *,
     deadline: float,
     max_tokens: int | None = None,
+    judge_user: str | None = None,
 ) -> JudgeOutcome:
     """Run the analysis judge at temperature 0.
 
-    The judge sees real provider ids. If JSON parsing or schema validation fails,
-    the caller still returns all raw answers and records ``meta.judge_error``.
-
-    The judge shares the panel's single absolute ``deadline`` (no extension —
-    invariant 1). Enforcement is provider-internal by contract: the provider checks
-    the remaining budget each attempt and returns a graceful error result when it is
-    exhausted, so a near-expired deadline degrades to ``meta.judge_error`` +
-    ``analysis=None`` rather than running unbounded.
+    The judge sees real provider ids. If JSON parsing, schema validation, deadline
+    enforcement, or provider execution fails, the caller still returns all raw
+    answers and records ``meta.judge_error``.
     """
     outcome = JudgeOutcome()
     if not answers:
@@ -70,22 +69,43 @@ async def run_deliberation_judge(
         outcome.analysis_error = "no analysis provider configured"
         return outcome
 
-    analysis_result = await analysis_provider.complete(
-        ChatRequest(
-            system=ANALYSIS_SYSTEM,
-            user=build_judge_user(question, answers),
-            max_tokens=max_tokens,
-            temperature=0,
-        ),
-        deadline=deadline,
-    )
-    outcome.usages.append((analysis_result.provider_id, analysis_result.usage))
-    outcome.analysis_text = analysis_result.text
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        outcome.analysis_error = "overall deadline exceeded"
+        return outcome
+
+    user_prompt = judge_user if judge_user is not None else build_judge_user(question, answers)
+    try:
+        analysis_result = await asyncio.wait_for(
+            analysis_provider.complete(
+                ChatRequest(
+                    system=ANALYSIS_SYSTEM,
+                    user=user_prompt,
+                    max_tokens=max_tokens,
+                    temperature=0,
+                ),
+                deadline=deadline,
+            ),
+            timeout=remaining,
+        )
+    except TimeoutError as exc:
+        outcome.analysis_error = str(exc) or "overall deadline exceeded"
+        return outcome
+    except Exception as exc:
+        outcome.analysis_error = str(exc) or type(exc).__name__
+        return outcome
+
     if analysis_result.status != "ok":
         outcome.analysis_error = analysis_result.error or "analysis call failed"
         return outcome
 
-    parsed = parse_lenient(analysis_result.text)
+    outcome.usages.append((analysis_result.provider_id, analysis_result.usage))
+    outcome.analysis_text = analysis_result.text
+
+    try:
+        parsed = parse_lenient(analysis_result.text)
+    except Exception:
+        parsed = None
     if parsed is None:
         outcome.analysis_error = "analysis returned malformed JSON"
         return outcome

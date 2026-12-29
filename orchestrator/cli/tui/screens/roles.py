@@ -9,7 +9,7 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
 from textual.widgets import Button, Checkbox, Select, Static
 
-from orchestrator.cli.config_ops import persist, set_judge, set_panel
+from orchestrator.cli.config_ops import persist, set_roles
 from orchestrator.cli.tui.screens.navigation import ARROW_NAV_BINDINGS, ArrowNavigationMixin
 
 NONE_VALUE = "__none__"
@@ -59,11 +59,17 @@ class RolesScreen(ArrowNavigationMixin, Screen[None]):
             return
         try:
             config = draft.to_config()
-            config = set_judge(config, self._selected_role(SEL_JUDGE_SELECT))
-            for provider in draft.providers:
-                checkbox_id = self._panel_checkbox_ids[provider.id]
-                checkbox = self.query_one(f"#{checkbox_id}", Checkbox)
-                config = set_panel(config, provider.id, checkbox.value)
+            panel_ids = [
+                provider.id
+                for provider in draft.providers
+                if self.query_one(f"#{self._panel_checkbox_ids[provider.id]}", Checkbox).value
+            ]
+            config = set_roles(
+                config,
+                judge_id=self._selected_role(SEL_JUDGE_SELECT),
+                panel_ids=panel_ids,
+                env_path=draft.env_path,
+            )
             persist(config, {}, draft.source_path, env_path=draft.env_path)
         except Exception as exc:
             self._set_status(str(exc))
@@ -114,8 +120,3 @@ class RolesScreen(ArrowNavigationMixin, Screen[None]):
 
     def _set_status(self, message: str) -> None:
         self.query_one("#roles-status", Static).update(message)
-
-    def _refresh_dashboard_widget(self) -> None:
-        refresh = getattr(self._dashboard, "refresh_dashboard", None)
-        if refresh is not None:
-            refresh()

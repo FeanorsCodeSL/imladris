@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
-from orchestrator.model_catalog import resolve_model_metadata
+from orchestrator.model_catalog import DEFAULT_CACHE_PATH, resolve_model_metadata
 
 BudgetState = Literal["unknown", "green", "amber", "red"]
 
@@ -44,16 +45,26 @@ def estimate_request_tokens(
     return estimate_text_tokens(prompt) + estimate_text_tokens(context) + expected_output_tokens
 
 
-def resolve_provider_context_window(provider) -> int | None:
+def resolve_provider_context_window(
+    provider,
+    *,
+    cache_path: str | Path = DEFAULT_CACHE_PATH,
+) -> int | None:
     for attr in ("context_window", "resolved_context_window"):
         value = getattr(provider, attr, None)
-        if value:
-            return int(value)
+        if value is not None and not isinstance(value, bool):
+            parsed = int(value)
+            if parsed > 0:
+                return parsed
     provider_key = getattr(provider, "catalog_key", None) or getattr(provider, "kind", None)
     model = getattr(provider, "model", None)
     if not provider_key or not model:
         return None
-    metadata = resolve_model_metadata(str(provider_key), str(model))
+    metadata = resolve_model_metadata(
+        str(provider_key),
+        str(model),
+        cache_path=cache_path,
+    )
     return metadata.context_window if metadata else None
 
 
@@ -64,7 +75,7 @@ def classify_budget(
     warning_ratio: float = 0.75,
     error_ratio: float = 0.9,
 ) -> tuple[BudgetState, float | None]:
-    if not context_window:
+    if context_window is None or isinstance(context_window, bool) or context_window <= 0:
         return "unknown", None
     ratio = estimated_tokens / context_window
     if ratio >= error_ratio:
@@ -83,8 +94,9 @@ def estimate_provider_budget(
     expected_output_tokens: int = 0,
     warning_ratio: float = 0.75,
     error_ratio: float = 0.9,
+    cache_path: str | Path = DEFAULT_CACHE_PATH,
 ) -> BudgetEstimate:
-    window = context_window or resolve_provider_context_window(provider)
+    window = context_window or resolve_provider_context_window(provider, cache_path=cache_path)
     estimated = estimate_request_tokens(prompt, context, expected_output_tokens)
     state, ratio = classify_budget(
         estimated,

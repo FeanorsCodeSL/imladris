@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 
-import httpx
+import httpx2
 import pytest
-import respx
 
 from orchestrator.fakes import FakeChatProvider
 from orchestrator.models import ChatRequest
@@ -23,12 +23,11 @@ def _provider(client, **kw):
     return OpenAiCompatibleProvider(desc, client)
 
 
-async def _always_retry(attempt, deadline):  # noqa: ARG001
+async def _always_retry(attempt, deadline):
     return True
 
 
 @pytest.mark.asyncio
-@respx.mock
 @pytest.mark.parametrize(
     "status,retryable",
     [
@@ -48,14 +47,14 @@ async def _always_retry(attempt, deadline):  # noqa: ARG001
 async def test_status_retry_policy(monkeypatch, status, retryable):
     calls = {"n": 0}
 
-    def handler(request):
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert str(request.url) == URL
         calls["n"] += 1
         if calls["n"] == 1:
-            return httpx.Response(status, text="transient")
-        return httpx.Response(200, json=_OK)
+            return httpx2.Response(status, text="transient")
+        return httpx2.Response(200, json=_OK)
 
-    respx.post(URL).mock(side_effect=handler)
-    async with httpx.AsyncClient() as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         provider = _provider(client, max_retries=1)
         monkeypatch.setattr(provider, "_backoff", _always_retry)
         result = await provider.complete(
@@ -73,7 +72,7 @@ async def test_status_retry_policy(monkeypatch, status, retryable):
 
 @pytest.mark.asyncio
 async def test_complete_short_circuits_on_expired_deadline():
-    async with httpx.AsyncClient() as client:
+    async with httpx2.AsyncClient() as client:
         provider = _provider(client, max_retries=2)
         result = await provider.complete(
             ChatRequest(system="s", user="u"), deadline=time.monotonic() - 1
@@ -83,18 +82,17 @@ async def test_complete_short_circuits_on_expired_deadline():
 
 
 @pytest.mark.asyncio
-@respx.mock
 async def test_connection_error_retries_then_recovers(monkeypatch):
     calls = {"n": 0}
 
-    def handler(request):
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert str(request.url) == URL
         calls["n"] += 1
         if calls["n"] == 1:
-            raise httpx.ConnectError("refused")
-        return httpx.Response(200, json=_OK)
+            raise httpx2.ConnectError("refused")
+        return httpx2.Response(200, json=_OK)
 
-    respx.post(URL).mock(side_effect=handler)
-    async with httpx.AsyncClient() as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         provider = _provider(client, max_retries=1)
         monkeypatch.setattr(provider, "_backoff", _always_retry)
         result = await provider.complete(
@@ -105,16 +103,15 @@ async def test_connection_error_retries_then_recovers(monkeypatch):
 
 
 @pytest.mark.asyncio
-@respx.mock
 async def test_connection_error_exhausts_max_retries(monkeypatch):
     calls = {"n": 0}
 
-    def handler(request):
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert str(request.url) == URL
         calls["n"] += 1
-        raise httpx.ConnectError("refused")
+        raise httpx2.ConnectError("refused")
 
-    respx.post(URL).mock(side_effect=handler)
-    async with httpx.AsyncClient() as client:
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         provider = _provider(client, max_retries=2)
         monkeypatch.setattr(provider, "_backoff", _always_retry)
         result = await provider.complete(
@@ -142,7 +139,7 @@ async def test_backoff_jitter_range_and_deadline_bound(monkeypatch):
         "orchestrator.providers.openai_compatible._retry_jitter_seconds", fake_jitter
     )
 
-    async with httpx.AsyncClient() as client:
+    async with httpx2.AsyncClient() as client:
         provider = _provider(client)
         assert await provider._backoff(0, deadline=time.monotonic() + 100) is True
         assert await provider._backoff(0, deadline=time.monotonic() + 0.001) is False
@@ -157,7 +154,7 @@ async def test_call_provider_records_raised_exception():
         id = "boom"
         model = "m"
 
-        async def complete(self, request, *, deadline):  # noqa: ARG002
+        async def complete(self, request, *, deadline):
             raise RuntimeError("kaboom")
 
     result = await _call_provider(_Boom(), ChatRequest(system="s", user="u"), time.monotonic() + 30)
@@ -172,3 +169,51 @@ async def test_call_provider_deadline_short_circuit_skips_call():
     assert result.status == "error"
     assert "overall deadline exceeded" in (result.error or "")
     assert fake.requests == []
+
+
+@pytest.mark.asyncio
+async def test_call_provider_enforces_deadline_against_hanging_provider(monkeypatch):
+    entered = asyncio.Event()
+    never = asyncio.Event()
+    observed_timeouts: list[float] = []
+    real_wait_for = asyncio.wait_for
+
+    class _Hanging:
+        id = "hang"
+        model = "m"
+
+        async def complete(self, request, *, deadline):
+            del request, deadline
+            entered.set()
+            await never.wait()
+
+    async def deterministic_wait_for(coro, **kwargs):
+        observed_timeouts.append(kwargs["timeout"])
+        task = asyncio.create_task(coro)
+        try:
+            await real_wait_for(entered.wait(), timeout=2.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            if not task.done():
+                task.cancel()
+        raise TimeoutError
+
+    real_monotonic = time.monotonic
+    monkeypatch.setattr("orchestrator.panel.monotonic", lambda: 200.0)
+    monkeypatch.setattr("orchestrator.panel.asyncio.wait_for", deterministic_wait_for)
+    assert time.monotonic is real_monotonic
+
+    result = await real_wait_for(
+        _call_provider(
+            _Hanging(),
+            ChatRequest(system="s", user="u"),
+            205.0,
+        ),
+        timeout=5.0,
+    )
+    assert entered.is_set()
+    assert observed_timeouts == [pytest.approx(5.0)]
+    assert result.status == "error"
+    assert result.error

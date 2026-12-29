@@ -1,0 +1,5 @@
+# Partial Draft Loading and Read-Only Repair Mode in the Configurator
+
+The `imladris` configurator loads configuration files row by row into a `Draft` (`orchestrator/cli/config_ops.py::load_draft()`) without running full `ImladrisConfig` validation, retaining valid provider entries alongside structured `ParseError` records and switching `DashboardScreen` into read-only repair mode (disabling mutating actions while keeping `Wire harnesses` and `Quit` available) whenever syntax or schema errors are present. This allows users to launch `imladris` against a damaged or partially valid configuration, inspect surviving entries and repair guidance, and avoid destructive automatic overwrites, whereas failing at startup or resetting malformed files automatically (rejected) would lock users out of diagnostics or discard hand-edited settings.
+
+Governs [Configurator](../specification/configurator/README.md), [TUI screens](../specification/configurator/tui-screens.md), [Configuration operations and probes](../specification/configurator/config-ops-and-probes.md), `orchestrator/cli/config_ops.py`, and `orchestrator/cli/tui/screens/dashboard.py`.

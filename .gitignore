@@ -44,3 +44,4 @@ models/
 .playwright-mcp/
 .codegraph/
 .uv-cache/
+/.worktrees/

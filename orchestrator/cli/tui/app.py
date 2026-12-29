@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
+import httpx2
 from textual.app import App
 
 from orchestrator.cli.config_ops import Draft, Issue, compute_issues, default_env_path, load_draft
@@ -16,10 +17,7 @@ DraftLoader = Callable[..., Draft]
 
 
 class ImladrisApp(App[int]):
-    """Full-screen configurator app.
-
-    Phase 2 owns the app shell and dashboard. Later phases add mutating screens.
-    """
+    """Full-screen configurator app."""
 
     CSS_PATH = "app.tcss"
     TITLE = "imladris"
@@ -32,11 +30,13 @@ class ImladrisApp(App[int]):
         home: str | Path | None = None,
         harness_status: HarnessStatus | None = None,
         draft_loader: DraftLoader = load_draft,
+        http_transport: httpx2.BaseTransport | None = None,
     ) -> None:
         super().__init__()
         self.config_path = config_path
-        self.home = expand_user_path(home) if home is not None else Path.home()
+        self.home = expand_user_path(home if home is not None else "~")
         self.env_path = default_env_path(self.home)
+        self.http_transport = http_transport
         self._harness_status = harness_status
         self._draft_loader = draft_loader
         self.draft: Draft | None = None

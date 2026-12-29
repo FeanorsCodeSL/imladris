@@ -1,113 +1,68 @@
-"""Build and persist ``~/.imladris/config.json`` from configurator answers.
+"""Persist validated Imladris configuration files as formatted JSON.
 
-Pure compatibility functions: callers provide :class:`WizardAnswers`, these turn
-them into a validated :class:`ImladrisConfig` and write pretty JSON. Secrets never
-appear here — providers carry only an ``api_key_env`` name.
+Secrets never appear here — providers carry only an ``api_key_env`` name.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import shutil
-from dataclasses import dataclass, field
+import stat
+import tempfile
 from pathlib import Path
 
-from orchestrator.cli.config_ops import add_member, set_judge
-from orchestrator.settings import (
-    ContextWindowSource,
-    Defaults,
-    ImladrisConfig,
-    ProviderDescriptor,
-    _strip_legacy_config,
-)
+from orchestrator.settings import ImladrisConfig, expand_user_path
 
 DEFAULT_CONFIG_PATH = "~/.imladris/config.json"
-DEFAULT_PRESET_NAME = "council"
 
 
-@dataclass
-class MemberAnswer:
-    id: str
-    base_url: str
-    model: str
-    kind: str = "openai"
-    catalog_key: str | None = None
-    context_window: int | None = None
-    resolved_context_window: int | None = None
-    context_window_source: ContextWindowSource = "unknown"
-    api_key_env: str | None = None
-    token: str | None = None
-    headers: dict[str, str] = field(default_factory=dict)
-
-
-@dataclass
-class WizardAnswers:
-    members: list[MemberAnswer]
-    analysis_model: str
-    preset_name: str = DEFAULT_PRESET_NAME
-    timeout_s: float = 90
-    include_local_only: bool = True
-    pricing: dict[str, dict[str, float]] = field(default_factory=dict)
-
-
-def build_config(answers: WizardAnswers) -> ImladrisConfig:
-    """Assemble a validated :class:`ImladrisConfig`.
-
-    Every member is a panellist; the chosen ``analysis_model`` additionally gets the
-    ``judge`` role. Raises if the roster is empty or exceeds 8 (via model validation).
-    """
-    if not answers.members:
-        raise ValueError("a council needs at least one member")
-
-    config: ImladrisConfig | None = None
-    for m in answers.members:
-        config = add_member(
-            config,
-            ProviderDescriptor(
-                id=m.id,
-                kind=m.kind,
-                catalog_key=m.catalog_key,
-                base_url=m.base_url,
-                model=m.model,
-                context_window=m.context_window,
-                resolved_context_window=m.resolved_context_window,
-                context_window_source=m.context_window_source,
-                api_key_env=m.api_key_env,
-                headers=m.headers,
-                roles=["panel"],
-            ),
-        )
-    if config is None:
-        raise ValueError("a council needs at least one member")
-    config = set_judge(config, answers.analysis_model)
-
-    data = config.model_dump(by_alias=True, exclude_none=True)
-    data["defaults"] = Defaults(
-        preset=answers.preset_name,
-        analysis_model=answers.analysis_model,
-        timeout_s=answers.timeout_s,
-    ).model_dump(exclude_none=True)
-    if answers.preset_name != DEFAULT_PRESET_NAME:
-        data["presets"][answers.preset_name] = data["presets"].pop(DEFAULT_PRESET_NAME)
-    if not answers.include_local_only:
-        data["presets"].pop("local-only", None)
-    data["pricing"] = {
-        k: {"in": v.get("in", 0), "out": v.get("out", 0)} for k, v in answers.pricing.items()
-    }
-    return ImladrisConfig.model_validate(_strip_legacy_config(data, warn=True))
-
-
-def env_from_members(answers: WizardAnswers) -> dict[str, str]:
-    """Return ``{api_key_env: token}`` for members that carry a token."""
-    return {m.api_key_env: m.token for m in answers.members if m.api_key_env and m.token}
+def _restore_backup(bak_path: Path, prior_bytes: bytes | None, prior_mode: int | None) -> None:
+    try:
+        if bak_path.exists():
+            os.chmod(bak_path, stat.S_IREAD | stat.S_IWRITE)
+        if prior_bytes is None:
+            bak_path.unlink(missing_ok=True)
+            return
+        bak_path.write_bytes(prior_bytes)
+        if prior_mode is not None:
+            os.chmod(bak_path, stat.S_IMODE(prior_mode))
+    except OSError:
+        pass
 
 
 def write_config(config: ImladrisConfig, path: str | Path = DEFAULT_CONFIG_PATH) -> Path:
-    """Write pretty JSON, creating the directory and backing up any existing file."""
-    target = Path(path).expanduser()
+    """Write pretty JSON atomically, creating the directory and backing up any existing file."""
+    target = expand_user_path(path)
+    destination = target.resolve(strict=False) if target.is_symlink() else target
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        shutil.copy2(target, target.with_suffix(target.suffix + ".bak"))
+    destination.parent.mkdir(parents=True, exist_ok=True)
     payload = config.model_dump(by_alias=True, exclude_none=True)
-    target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    content = json.dumps(payload, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=destination.parent)
+    tmp_path = Path(tmp_name)
+    bak_path = target.with_suffix(target.suffix + ".bak")
+    backup_written = False
+    prior_bak: bytes | None = None
+    prior_bak_mode: int | None = None
+    try:
+        try:
+            handle = open(fd, "w", encoding="utf-8", newline="\n")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(content)
+        if target.exists():
+            if bak_path.exists():
+                prior_bak = bak_path.read_bytes()
+                prior_bak_mode = bak_path.stat().st_mode
+            shutil.copy2(target, bak_path)
+            backup_written = True
+        os.replace(tmp_path, destination)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        if backup_written:
+            _restore_backup(bak_path, prior_bak, prior_bak_mode)
+        raise
     return target
