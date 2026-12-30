@@ -28,6 +28,15 @@ def test_lenient_json_tries_each_fenced_block():
     assert parse_lenient(text) == {"ok": True}
 
 
+def test_lenient_json_recovers_object_past_braces_in_prose():
+    # Reasoning that mentions braces around the real object must not make the
+    # extraction span the prose and fail.
+    assert parse_lenient('I considered {option A} and {option B}.\n{"consensus": ["x"]}') == {
+        "consensus": ["x"]
+    }
+    assert parse_lenient('{"consensus": ["x"]}\nNote: see {appendix}') == {"consensus": ["x"]}
+
+
 def test_build_provider_is_always_openai_compatible():
     for kind in ("openai", "openrouter"):
         desc = ProviderDescriptor(id="p", kind=kind, base_url="http://x/v1", model="m")

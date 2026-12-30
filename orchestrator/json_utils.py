@@ -35,17 +35,32 @@ def parse_lenient(text: str) -> dict[str, Any] | None:
     """Best-effort extraction of a single JSON object from model output.
 
     Strategies are *additive*, not exclusive: try each fenced ```` ``` ```` block,
-    then the outer-brace span of the original string. A model that wraps reasoning in
-    a fence but emits the real JSON elsewhere is still recovered."""
+    then each ``{`` in the original string as the start of a JSON object. A model
+    that wraps reasoning in a fence but emits the real JSON elsewhere is still
+    recovered, as is one whose reasoning mentions braces (``{option A}``) before
+    or after the object: slicing from the first ``{`` to the last ``}`` would
+    span that prose and fail to parse."""
     s = text.strip()
     for fenced in _fenced_blocks(s):
         parsed = _loads_dict(fenced.strip())
         if parsed is not None:
             return parsed
+    decoder = json.JSONDecoder()
     start = s.find("{")
-    end = s.rfind("}")
-    if start >= 0 and end > start:
-        return _loads_dict(s[start : end + 1])
+    while start >= 0:
+        try:
+            data, _ = decoder.raw_decode(s, start)
+        except RecursionError:
+            # Deeply nested input: give up rather than retrying at every
+            # nested ``{``, which would extract an inner object (or recurse
+            # repeatedly) instead of degrading as malformed JSON.
+            return None
+        except ValueError:
+            start = s.find("{", start + 1)
+            continue
+        if isinstance(data, dict):
+            return data
+        start = s.find("{", start + 1)
     return None
 
 

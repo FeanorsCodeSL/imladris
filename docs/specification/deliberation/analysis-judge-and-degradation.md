@@ -35,8 +35,8 @@ When panel fan-out produces at least one `status == "ok"` `ChatResult`, `_run_de
 `parse_lenient(text)` (`orchestrator/json_utils.py`) extracts a single JSON object additively:
 
 1. Scans every fenced ```` ``` ```` block in `text.strip()`, stripping an optional case-insensitive `json` tag followed by whitespace, and returns the first block that parses via `json.loads()` as a `dict`.
-2. If no fenced block yields a `dict`, parses the slice from the first `{` to the last `}` in `text.strip()`.
-3. `_loads_dict()` returns `None` for non-dictionaries and catches `json.JSONDecodeError`, `ValueError` and `RecursionError`. A number or nested object beyond the Python decoder's limits produces a malformed JSON error. If the decoder accepts the same object, `Analysis` still rejects unknown fields with a schema error. Both paths preserve the successful panel answers.
+2. If no fenced block yields a `dict`, tries each `{` in `text.strip()` as the start of a JSON object (`json.JSONDecoder.raw_decode()`) and returns the first object that parses, so braces mentioned in reasoning before or after the object do not make the extraction span that prose and fail.
+3. `_loads_dict()` returns `None` for non-dictionaries and catches `json.JSONDecodeError`, `ValueError` and `RecursionError`; the `{`-scan likewise skips positions that fail with `ValueError` and gives up on `RecursionError` instead of extracting an inner object from deeply nested input. A number or nested object beyond the Python decoder's limits produces a malformed JSON error. If the decoder accepts the same object, `Analysis` still rejects unknown fields with a schema error. Both paths preserve the successful panel answers.
 
 ## Degradation matrix and contract-stable envelopes
 
