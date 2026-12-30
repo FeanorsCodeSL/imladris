@@ -3,6 +3,9 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from time import monotonic
+from typing import Any
+
+from pydantic import ValidationError
 
 from orchestrator.interfaces import ChatProvider
 from orchestrator.json_utils import parse_lenient
@@ -43,6 +46,14 @@ def build_judge_user(question: str, answers: list[RawAnswer]) -> str:
     """The judge's user-message content. Single source of truth so the advisory cost
     estimate counts exactly what the judge is sent (the question plus the answers)."""
     return f"QUESTION:\n{question}\n\n{render_answers(answers)}"
+
+
+def _is_analysis(candidate: dict[str, Any]) -> bool:
+    try:
+        Analysis.model_validate(candidate)
+    except ValidationError:
+        return False
+    return True
 
 
 async def run_deliberation_judge(
@@ -103,7 +114,7 @@ async def run_deliberation_judge(
     outcome.analysis_text = analysis_result.text
 
     try:
-        parsed = parse_lenient(analysis_result.text)
+        parsed = parse_lenient(analysis_result.text, accepts=_is_analysis)
     except Exception:
         parsed = None
     if parsed is None:
