@@ -1,6 +1,12 @@
 # Imladris
 
-[![CI](https://github.com/FeanorsCodeSL/imladris/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/FeanorsCodeSL/imladris/actions/workflows/ci.yml) · [Releases](https://github.com/FeanorsCodeSL/imladris/releases) · [MIT license](LICENSE)
+<a href="https://feanorscode.com/en#imladris"><img src="docs/images/card.png" alt="Imladris. A council of AIs for hard questions." width="100%"></a>
+
+**Ask several AI models the same question and see where they disagree.**
+
+[![CI](https://github.com/FeanorsCodeSL/imladris/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/FeanorsCodeSL/imladris/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/FeanorsCodeSL/imladris?label=release)](https://github.com/FeanorsCodeSL/imladris/releases/latest)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 Imladris lets **Claude Code, Codex, and OpenCode** ask several language models the same question. A judge model compares their answers and flags disagreements, missing evidence, and blind spots. Your assistant gets both the comparison and the original answers so it can write the final response.
 
