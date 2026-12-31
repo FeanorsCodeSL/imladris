@@ -16,7 +16,7 @@ When panel fan-out produces at least one `status == "ok"` `ChatResult`, `_run_de
 4. Calls `asyncio.wait_for(analysis_provider.complete(ChatRequest(system=ANALYSIS_SYSTEM, user=user_prompt, max_tokens=max_tokens, temperature=0), deadline=deadline), timeout=remaining)`. The judge always runs at `temperature=0` without `reasoning_effort`.
 5. `ANALYSIS_SYSTEM` instructs the judge to analyze rather than curate, merge, or author a final answer; preserve contradictions, minority-but-plausible claims, caveats, assumptions, source limits, and uncertainty; attribute `contradictions`, `partial_coverage`, and `unique_insights` to real provider IDs; and emit strict JSON only.
 6. If `analysis_result.status != "ok"`, `run_deliberation_judge()` records `outcome.analysis_error = analysis_result.error or "analysis call failed"` and returns without adding to `outcome.usages` or setting `outcome.analysis_text`.
-7. On `status == "ok"`, appends `(analysis_result.provider_id, analysis_result.usage)` to `outcome.usages`, sets `outcome.analysis_text = analysis_result.text`, parses `analysis_result.text` with `parse_lenient()`, and validates the dictionary with `Analysis.model_validate(parsed)` (so completed judge calls that emit malformed or schema-invalid JSON still count toward advisory cost).
+7. On `status == "ok"`, appends `(analysis_result.provider_id, analysis_result.usage)` to `outcome.usages`, sets `outcome.analysis_text = analysis_result.text`, extracts the last object that validates as `Analysis` with `parse_lenient()`, and validates the dictionary with `Analysis.model_validate(parsed)` (so completed judge calls that emit malformed or schema-invalid JSON still count toward advisory cost).
 8. `_run_deliberation()` recomputes `meta["elapsed_ms"]` after the judge finishes so total elapsed time includes judge latency.
 
 ## Analysis schema and lenient JSON parsing
@@ -32,11 +32,11 @@ When panel fan-out produces at least one `status == "ok"` `ChatResult`, `_run_de
 
 `Analysis.reject_empty_payload()` rejects `{}` unless at least one declared field is present in `model_fields_set`. Unknown keys (such as `final_answer`) fail schema validation and degrade to `meta["judge_error"]`.
 
-`parse_lenient(text)` (`orchestrator/json_utils.py`) extracts a single JSON object additively:
+`parse_lenient(text, accepts)` (`orchestrator/json_utils.py`) extracts a single JSON object:
 
-1. Scans every fenced ```` ``` ```` block in `text.strip()`, stripping an optional case-insensitive `json` tag followed by whitespace, and returns the first block that parses via `json.loads()` as a `dict`.
-2. If no fenced block yields a `dict`, parses the slice from the first `{` to the last `}` in `text.strip()`.
-3. `_loads_dict()` returns `None` for non-dictionaries and catches `json.JSONDecodeError`, `ValueError` and `RecursionError`. A number or nested object beyond the Python decoder's limits produces a malformed JSON error. If the decoder accepts the same object, `Analysis` still rejects unknown fields with a schema error. Both paths preserve the successful panel answers.
+1. `_embedded_objects()` tries each `{` in `text.strip()`, inside or outside fenced blocks, as the start of a JSON object with `json.JSONDecoder.raw_decode()`. It resumes after the end of each parsed object, moves to the next `{` on `ValueError`, and stops on `RecursionError`.
+2. Returns the last object for which `accepts` is true. `run_deliberation_judge()` passes `_is_analysis()` (`orchestrator/judge.py`), which is true when `Analysis.model_validate()` succeeds, so an earlier draft, an echoed `ANALYSIS_SYSTEM` template, an unrelated object or braces in prose do not replace the final analysis.
+3. If no object is accepted, `_loads_dict()` parses the slice from the first `{` to the last `}`. A `dict` is returned and fails `Analysis` validation with a schema error; anything else, including truncated output and a number or nesting beyond the Python decoder's limits, returns `None` and produces a malformed JSON error. Both paths preserve the successful panel answers.
 
 ## Degradation matrix and contract-stable envelopes
 

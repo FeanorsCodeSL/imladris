@@ -13,6 +13,7 @@ from orchestrator.models import RawAnswer, TokenUsage
 from orchestrator.tests.helpers import ANALYSIS_JSON_IDS
 
 ANSWERS = [RawAnswer(id="a", answer="answer a"), RawAnswer(id="b", answer="answer b")]
+ANALYSIS_TEMPLATE = ANALYSIS_SYSTEM[ANALYSIS_SYSTEM.index("{") :]
 
 
 def _deadline(seconds: float = 60.0) -> float:
@@ -63,6 +64,55 @@ async def test_malformed_analysis_json_degrades():
     assert "malformed JSON" in outcome.analysis_error
     assert outcome.usages == [("ja", TokenUsage(input=10, output=20))]
     assert outcome.analysis_text == "totally not json"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "judge_text",
+    [
+        'Draft: {"consensus": ["draft"]}\nFinal: {"consensus": ["final"]}',
+        f'Shape: {ANALYSIS_TEMPLATE}\nResult: {{"consensus": ["final"]}}',
+        f'```json\n{ANALYSIS_TEMPLATE}\n```\n```json\n{{"consensus": ["final"]}}\n```',
+        f'```json\n{ANALYSIS_TEMPLATE}\n```\nResult: {{"consensus": ["final"]}}',
+        'Panel a proposed {"retries": 3} over {}.\n{"consensus": ["final"]}',
+        '{"consensus": ["final"]}\nPanel a proposed {"retries": 3} over {}.',
+        'I weighed {option A} and {option B}.\n{"consensus": ["final"]}\nSee {appendix}.',
+    ],
+    ids=[
+        "draft-first",
+        "template-first",
+        "fenced-template-first",
+        "fenced-template-then-bare-answer",
+        "small-objects-first",
+        "small-objects-last",
+        "prose-braces-around",
+    ],
+)
+async def test_final_analysis_is_selected_over_other_embedded_objects(judge_text):
+    outcome = await run_deliberation_judge(
+        "q",
+        ANSWERS,
+        FakeChatProvider("ja", text=judge_text),
+        deadline=_deadline(),
+    )
+    assert outcome.analysis_error is None
+    assert outcome.analysis.consensus == ["final"]
+
+
+@pytest.mark.asyncio
+async def test_truncated_analysis_degrades_instead_of_using_a_nested_object():
+    truncated = (
+        '{"consensus": ["x"], "contradictions": [{"topic": "t", "positions": []}], '
+        '"blind_spots": ["cut o'
+    )
+    outcome = await run_deliberation_judge(
+        "q",
+        ANSWERS,
+        FakeChatProvider("ja", text=truncated),
+        deadline=_deadline(),
+    )
+    assert outcome.analysis is None
+    assert outcome.analysis_error == "analysis returned malformed JSON"
 
 
 @pytest.mark.asyncio
